@@ -1,0 +1,4 @@
+# Local Cloudflare Wrangler secrets (copy to .dev.vars for `npm run cf:dev`)
+# Never commit .dev.vars to git.
+GEMINI_API_KEY="MY_GEMINI_API_KEY"
+NVIDIA_API_KEY="MY_NVIDIA_NIM_API_KEY"

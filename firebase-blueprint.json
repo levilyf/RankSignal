@@ -1,0 +1,414 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Authenticated user profile and workspace preferences. Strictly owner-private PII document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified work email address (PII).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "description": "User job title displayed in workspace profile.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "workspaceName": {
+          "type": "string",
+          "description": "Workspace organization display name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["free", "starter", "growth", "agency"],
+          "description": "Selected RankSignal subscription tier."
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "annual"],
+          "description": "Selected subscription billing frequency."
+        },
+        "activeWebsiteId": {
+          "type": "string",
+          "description": "Currently selected tracked website document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest workspace update."
+        }
+      },
+      "required": [
+        "uid",
+        "name",
+        "email",
+        "role",
+        "workspaceName",
+        "planId",
+        "billingCycle",
+        "activeWebsiteId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedWebsite": {
+      "title": "TrackedWebsite",
+      "description": "A brand and website domain monitored within a user workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "brandName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "pattern": "^[a-z0-9][a-z0-9.-]{1,118}[a-z0-9]$"
+        },
+        "industry": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Paused"]
+        },
+        "visibilityScore": {
+          "type": "number"
+        },
+        "mentionRate": {
+          "type": "number"
+        },
+        "shareOfVoice": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "brandName",
+        "domain",
+        "industry",
+        "status",
+        "visibilityScore",
+        "mentionRate",
+        "shareOfVoice",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedPrompt": {
+      "title": "TrackedPrompt",
+      "description": "Custom commercial prompt monitored across selected AI search engines.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 240
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Buyer Recommendations",
+            "Competitor Comparisons",
+            "How-To & Playbooks",
+            "Enterprise Evaluation"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Paused"]
+        },
+        "engines": {
+          "type": "array",
+          "description": "Bounded allowlisted array of up to 4 AI engines."
+        },
+        "mentionRate": {
+          "type": "number"
+        },
+        "avgPosition": {
+          "type": "number"
+        },
+        "topCompetitor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "prompt",
+        "category",
+        "status",
+        "engines",
+        "mentionRate",
+        "topCompetitor",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedCompetitor": {
+      "title": "TrackedCompetitor",
+      "description": "Custom competitor benchmarked inside a user workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "visibilityShare": {
+          "type": "number"
+        },
+        "mentions": {
+          "type": "number"
+        },
+        "trendPp": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "visibilityShare",
+        "mentions",
+        "trendPp",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Workspace roster member entry (owner-private PII subcollection).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Owner", "Admin", "Analyst", "Viewer"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Invited"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "email",
+        "role",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MonitoringRun": {
+      "title": "MonitoringRun",
+      "description": "Immutable live AI search visibility check result persisted for a workspace owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 240
+        },
+        "brandName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "pattern": "^[a-z0-9][a-z0-9.-]{1,118}[a-z0-9]$"
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["gemini", "chatgpt", "perplexity", "claude", "nemotron", "minimax", "deepseek"]
+        },
+        "brandMentioned": {
+          "type": "boolean"
+        },
+        "rankPosition": {
+          "type": "number"
+        },
+        "sentiment": {
+          "type": "string",
+          "enum": ["Positive", "Neutral", "Missed"]
+        },
+        "topCompetitor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "citedDomains": {
+          "type": "array"
+        },
+        "citedUrlsJson": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "liveGrounded": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "prompt",
+        "brandName",
+        "domain",
+        "engine",
+        "brandMentioned",
+        "sentiment",
+        "topCompetitor",
+        "excerpt",
+        "citedDomains",
+        "liveGrounded",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Private owner-only user profile and workspace preferences."
+    },
+    "/users/{userId}/websites/{websiteId}": {
+      "schema": { "$ref": "#/entities/TrackedWebsite" },
+      "description": "Tracked brand domains belonging to the workspace owner."
+    },
+    "/users/{userId}/prompts/{promptId}": {
+      "schema": { "$ref": "#/entities/TrackedPrompt" },
+      "description": "Custom monitored search prompts belonging to the workspace owner."
+    },
+    "/users/{userId}/competitors/{competitorId}": {
+      "schema": { "$ref": "#/entities/TrackedCompetitor" },
+      "description": "Custom tracked competitors belonging to the workspace owner."
+    },
+    "/users/{userId}/teamMembers/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Owner-private workspace team roster entries."
+    },
+    "/users/{userId}/monitoringRuns/{runId}": {
+      "schema": { "$ref": "#/entities/MonitoringRun" },
+      "description": "Immutable live web-grounded AI monitoring check records for the workspace owner."
+    }
+  }
+}

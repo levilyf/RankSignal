@@ -1,0 +1,6 @@
+{
+  "name": "RankSignal",
+  "description": "AI Search Visibility Intelligence platform tracking brand mentions, competitor recommendations, and cited sources across AI search engines.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

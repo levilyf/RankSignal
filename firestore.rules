@@ -1,0 +1,380 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // -----------------------------------------------------------------------
+    // Global Safety Net (Default Deny)
+    // -----------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Hardened Global Primitives
+    // -----------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidDomain(domain) {
+      return domain is string
+        && domain.size() >= 3
+        && domain.size() <= 120
+        && domain.matches('^[a-z0-9][a-z0-9.-]{1,118}[a-z0-9]$');
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 3
+        && email.size() <= 254
+        && email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$');
+    }
+
+    // -----------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -----------------------------------------------------------------------
+    function isValidUserWorkspace(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'role', 'workspaceName',
+          'planId', 'billingCycle', 'activeWebsiteId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'role', 'workspaceName',
+          'planId', 'billingCycle', 'activeWebsiteId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && isValidEmail(data.email)
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 100
+        && data.planId in ['free', 'starter', 'growth', 'agency']
+        && data.billingCycle in ['monthly', 'annual']
+        && isValidId(data.activeWebsiteId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrackedWebsite(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'brandName', 'domain', 'industry', 'status',
+          'visibilityScore', 'mentionRate', 'shareOfVoice', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'brandName', 'domain', 'industry', 'status',
+          'visibilityScore', 'mentionRate', 'shareOfVoice', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.brandName is string && data.brandName.size() >= 2 && data.brandName.size() <= 80
+        && isValidDomain(data.domain)
+        && data.industry is string && data.industry.size() >= 1 && data.industry.size() <= 80
+        && data.status in ['Active', 'Paused']
+        && data.visibilityScore is number && data.visibilityScore >= 0 && data.visibilityScore <= 100
+        && data.mentionRate is number && data.mentionRate >= 0 && data.mentionRate <= 100
+        && data.shareOfVoice is number && data.shareOfVoice >= 0 && data.shareOfVoice <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrackedPrompt(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'prompt', 'category', 'status', 'engines',
+          'mentionRate', 'topCompetitor', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'prompt', 'category', 'status', 'engines',
+          'mentionRate', 'avgPosition', 'topCompetitor', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.prompt is string && data.prompt.size() >= 6 && data.prompt.size() <= 240
+        && data.category in [
+          'Buyer Recommendations',
+          'Competitor Comparisons',
+          'How-To & Playbooks',
+          'Enterprise Evaluation'
+        ]
+        && data.status in ['Active', 'Paused']
+        && data.engines is list
+        && data.engines.size() >= 1
+        && data.engines.size() <= 7
+        && data.engines[0] is string
+        && data.engines.hasOnly(['chatgpt', 'perplexity', 'claude', 'gemini', 'nemotron', 'minimax', 'deepseek'])
+        && data.mentionRate is number && data.mentionRate >= 0 && data.mentionRate <= 100
+        && (!('avgPosition' in data) || data.avgPosition == null || (data.avgPosition is number && data.avgPosition >= 1 && data.avgPosition <= 20))
+        && data.topCompetitor is string && data.topCompetitor.size() >= 1 && data.topCompetitor.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrackedCompetitor(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'visibilityShare', 'mentions', 'trendPp', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'visibilityShare', 'mentions', 'trendPp', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.visibilityShare is number && data.visibilityShare >= 0 && data.visibilityShare <= 100
+        && data.mentions is number && data.mentions >= 0 && data.mentions <= 1000000
+        && data.trendPp is number && data.trendPp >= -100 && data.trendPp <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamMember(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'email', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'email', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && isValidEmail(data.email)
+        && data.role in ['Owner', 'Admin', 'Analyst', 'Viewer']
+        && data.status in ['Active', 'Invited']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonitoringRun(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'prompt', 'brandName', 'domain', 'engine', 'brandMentioned',
+          'sentiment', 'topCompetitor', 'excerpt', 'citedDomains', 'liveGrounded',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'prompt', 'brandName', 'domain', 'engine', 'brandMentioned',
+          'rankPosition', 'sentiment', 'topCompetitor', 'excerpt', 'citedDomains',
+          'citedUrlsJson', 'liveGrounded', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.prompt is string && data.prompt.size() >= 6 && data.prompt.size() <= 240
+        && data.brandName is string && data.brandName.size() >= 2 && data.brandName.size() <= 80
+        && isValidDomain(data.domain)
+        && data.engine in ['gemini', 'chatgpt', 'perplexity', 'claude', 'nemotron', 'minimax', 'deepseek']
+        && data.brandMentioned is bool
+        && (!('rankPosition' in data) || data.rankPosition == null || (data.rankPosition is number && data.rankPosition >= 1 && data.rankPosition <= 20))
+        && data.sentiment in ['Positive', 'Neutral', 'Missed']
+        && data.topCompetitor is string && data.topCompetitor.size() >= 1 && data.topCompetitor.size() <= 80
+        && data.excerpt is string && data.excerpt.size() >= 1 && data.excerpt.size() <= 2000
+        && data.citedDomains is list && data.citedDomains.size() <= 12
+        && (data.citedDomains.size() == 0 || data.citedDomains[0] is string)
+        && (!('citedUrlsJson' in data) || (data.citedUrlsJson is string && data.citedUrlsJson.size() <= 4000))
+        && data.liveGrounded is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -----------------------------------------------------------------------
+    // Collection Rules
+    // -----------------------------------------------------------------------
+    match /users/{userId} {
+      // PII-isolated: only the verified owner can read their own profile. Never allow list.
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update profile & workspace info
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'updatedAt']) ||
+          // Action: Update subscription & billing selection
+          incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'billingCycle', 'updatedAt']) ||
+          // Action: Switch active tracked website
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeWebsiteId', 'updatedAt']) ||
+          // Action: Full workspace sync on reset/onboarding
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'planId', 'billingCycle', 'activeWebsiteId', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // Tracked Websites Subcollection
+      match /websites/{websiteId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(websiteId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(websiteId)
+          && isValidTrackedWebsite(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(websiteId)
+          && isValidTrackedWebsite(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Update website status
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            // Action: Update website metadata
+            incoming().diff(existing()).affectedKeys().hasOnly(['brandName', 'industry', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(websiteId) && parentUserExists(userId);
+      }
+
+      // Tracked Prompts Subcollection
+      match /prompts/{promptId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(promptId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(promptId)
+          && isValidTrackedPrompt(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(promptId)
+          && isValidTrackedPrompt(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Pause or resume prompt monitoring
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            // Action: Edit prompt text, category, or engines
+            incoming().diff(existing()).affectedKeys().hasOnly(['prompt', 'category', 'engines', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(promptId) && parentUserExists(userId);
+      }
+
+      // Custom Competitors Subcollection
+      match /competitors/{competitorId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(competitorId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(competitorId)
+          && isValidTrackedCompetitor(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(competitorId)
+          && isValidTrackedCompetitor(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Rename competitor
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(competitorId) && parentUserExists(userId);
+      }
+
+      // Team Members Subcollection (PII-isolated strictly to workspace owner)
+      match /teamMembers/{memberId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(memberId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(memberId)
+          && isValidTeamMember(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(memberId)
+          && isValidTeamMember(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Change team member role or status
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(memberId) && parentUserExists(userId);
+      }
+
+      // Live Monitoring Runs Subcollection (Immutable log of live grounded checks)
+      match /monitoringRuns/{runId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(runId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(runId)
+          && isValidMonitoringRun(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(runId) && parentUserExists(userId);
+      }
+    }
+  }
+}
