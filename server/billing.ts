@@ -464,8 +464,7 @@ export function parseDodoWebhookEvent(
   const isRevoke =
     eventType === 'subscription.cancelled' ||
     eventType === 'subscription.expired' ||
-    eventType === 'subscription.failed' ||
-    eventType === 'payment.failed';
+    eventType === 'subscription.failed';
 
   const isOnHold = eventType === 'subscription.on_hold';
 
