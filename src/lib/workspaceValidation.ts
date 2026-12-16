@@ -347,3 +347,31 @@ export function validateTeamMemberDoc(
   }
   return { valid: true };
 }
+
+export function validateAdminGrantDoc(
+  data: Record<string, unknown>,
+  adminUid: string,
+  callerEmail: string
+): ValidationResult {
+  const requiredKeys = ['uid', 'email', 'grantedBy', 'createdAt', 'updatedAt'];
+  const allowedKeys = [...requiredKeys, 'note'];
+  for (const k of requiredKeys) {
+    if (!(k in data)) return { valid: false, reason: `Missing required field: ${k}` };
+  }
+  for (const k of Object.keys(data)) {
+    if (!allowedKeys.includes(k)) return { valid: false, reason: `Unexpected field: ${k}` };
+  }
+  if (!isValidFirestoreId(data.uid) || data.uid !== adminUid) {
+    return { valid: false, reason: 'adminUid mismatch' };
+  }
+  if (!isValidEmailAddress(data.email)) {
+    return { valid: false, reason: 'Invalid admin email' };
+  }
+  if (!isValidEmailAddress(data.grantedBy) || data.grantedBy !== callerEmail) {
+    return { valid: false, reason: 'grantedBy mismatch' };
+  }
+  if ('note' in data && (typeof data.note !== 'string' || data.note.length < 1 || data.note.length > 120)) {
+    return { valid: false, reason: 'Invalid note length' };
+  }
+  return { valid: true };
+}

@@ -383,12 +383,51 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Trusted co-admin grant document enabling Founder Admin workspace & support access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "grantedBy": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserWorkspace" },
-      "description": "Private owner-only user profile and workspace preferences."
+      "description": "Private owner-only user profile and workspace preferences (readable by verified Founder Admin)."
     },
     "/users/{userId}/websites/{websiteId}": {
       "schema": { "$ref": "#/entities/TrackedWebsite" },
@@ -409,6 +448,10 @@
     "/users/{userId}/monitoringRuns/{runId}": {
       "schema": { "$ref": "#/entities/MonitoringRun" },
       "description": "Immutable live web-grounded AI monitoring check records for the workspace owner."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Founder-managed co-admin allowlist documents keyed by verified Firebase UID."
     }
   }
 }

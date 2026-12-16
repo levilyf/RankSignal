@@ -15,6 +15,7 @@ import {
   Plus,
   Scale,
   Settings,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import {
@@ -32,6 +33,7 @@ interface AppShellProps {
   activeWebsiteId: string;
   onSelectWebsite: (id: string) => void;
   user: WorkspaceUser;
+  isAdmin?: boolean;
   isCloudSynced?: boolean;
   cloudSyncing?: boolean;
   onPromptSignIn?: () => void;
@@ -63,6 +65,7 @@ export function AppShell({
   activeWebsiteId,
   onSelectWebsite,
   user,
+  isAdmin = false,
   isCloudSynced = false,
   cloudSyncing = false,
   onPromptSignIn,
@@ -77,8 +80,16 @@ export function AppShell({
     websites.find((w) => w.id === activeWebsiteId) ?? websites[0];
   const currentPlan =
     PRICING_PLANS.find((p) => p.id === user.planId) ?? PRICING_PLANS[0];
+  const adminNavItem = {
+    id: 'admin' as AppSection,
+    label: 'Founder Admin',
+    shortLabel: 'Admin',
+    icon: ShieldCheck,
+  };
   const activeItem =
-    SIDEBAR_ITEMS.find((item) => item.id === activeSection) ?? SIDEBAR_ITEMS[0];
+    activeSection === 'admin' && isAdmin
+      ? adminNavItem
+      : SIDEBAR_ITEMS.find((item) => item.id === activeSection) ?? SIDEBAR_ITEMS[0];
 
   const initials = user.name
     .split(' ')
@@ -89,7 +100,8 @@ export function AppShell({
 
   const mobilePrimary: AppSection[] = ['overview', 'visibility', 'prompts', 'competitors'];
   const mobileSecondary: AppSection[] = ['citations', 'reports', 'settings'];
-  const isSecondaryActive = mobileSecondary.includes(activeSection);
+  const isSecondaryActive =
+    mobileSecondary.includes(activeSection) || (isAdmin && activeSection === 'admin');
 
   return (
     <div className="min-h-screen bg-[#FBF7F2] text-[#0D1520] flex">
@@ -168,6 +180,29 @@ export function AppShell({
               </button>
             );
           })}
+
+          {isAdmin && (
+            <div className="pt-2 mt-2 border-t border-[#F0E8DE]">
+              <button
+                type="button"
+                onClick={() => onSelectSection('admin')}
+                aria-current={activeSection === 'admin' ? 'page' : undefined}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm rounded-xl transition-all duration-150 cursor-pointer ${
+                  activeSection === 'admin'
+                    ? 'bg-[#FCEEE2] text-[#0D1520] font-semibold'
+                    : 'text-[#4B5563] font-medium hover:text-[#0D1520] hover:bg-[#FAF5EF]'
+                }`}
+              >
+                <ShieldCheck
+                  className={`w-4 h-4 shrink-0 ${
+                    activeSection === 'admin' ? 'text-[#FF5A0A]' : 'text-[#6B7280]'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>Founder Admin</span>
+              </button>
+            </div>
+          )}
         </nav>
 
         {/* Plan & Account Footer */}
@@ -398,6 +433,28 @@ export function AppShell({
                   </button>
                 );
               })}
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreDrawerOpen(false);
+                    onSelectSection('admin');
+                  }}
+                  className={`flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-medium ${
+                    activeSection === 'admin'
+                      ? 'bg-[#FCEEE2] text-[#0D1520] font-semibold'
+                      : 'text-[#374151] hover:bg-[#FAF5EF]'
+                  }`}
+                >
+                  <ShieldCheck
+                    className={`w-4 h-4 ${
+                      activeSection === 'admin' ? 'text-[#FF5A0A]' : 'text-[#5A6270]'
+                    }`}
+                  />
+                  <span>Founder Admin</span>
+                </button>
+              )}
             </div>
 
             <div className="pt-3 border-t border-[#EFE7DE] flex items-center justify-between gap-3">

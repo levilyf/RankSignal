@@ -24,3 +24,11 @@ LEMONSQUEEZY_VARIANT_GROWTH_MONTHLY=""
 LEMONSQUEEZY_VARIANT_GROWTH_ANNUAL=""
 LEMONSQUEEZY_VARIANT_AGENCY_MONTHLY=""
 LEMONSQUEEZY_VARIANT_AGENCY_ANNUAL=""
+
+# Resend Transactional Emails
+RESEND_API_KEY=""
+RESEND_FROM_EMAIL="RankSignal <onboarding@resend.dev>"
+RESEND_REPLY_TO=""
+
+# Optional additional verified admin emails (comma-separated)
+ADMIN_EMAILS=""

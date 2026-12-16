@@ -34,8 +34,10 @@ export function VisibilityShareCard({
   children,
 }: VisibilityShareCardProps) {
   const gradId = useId();
-  const [showTip, setShowTip] = useState(false);
+  const [hoverTip, setHoverTip] = useState(false);
+  const [pinnedTip, setPinnedTip] = useState(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const showTip = hoverTip || pinnedTip;
 
   const width = 260;
   const height = 104;
@@ -94,11 +96,22 @@ export function VisibilityShareCard({
               <span className="text-sm font-medium text-[#4B5563]">Visibility Share</span>
               <button
                 type="button"
-                onClick={() => setShowTip((v) => !v)}
-                onMouseEnter={() => setShowTip(true)}
-                onMouseLeave={() => setShowTip(false)}
+                onClick={() => {
+                  setPinnedTip((prev) => {
+                    const next = !prev;
+                    if (!next) setHoverTip(false);
+                    return next;
+                  });
+                }}
+                onMouseEnter={() => setHoverTip(true)}
+                onMouseLeave={() => setHoverTip(false)}
+                onBlur={() => {
+                  setHoverTip(false);
+                  setPinnedTip(false);
+                }}
+                aria-expanded={showTip}
                 aria-label="About Visibility Share"
-                className="text-[#8B939E] hover:text-[#0D1520] transition-colors cursor-pointer"
+                className="p-1 -m-1 rounded-md text-[#8B939E] hover:text-[#0D1520] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#FF5A0A]"
               >
                 <Info className="w-3.5 h-3.5" />
               </button>

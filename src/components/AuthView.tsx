@@ -8,11 +8,13 @@ import {
   Loader2,
   MailCheck,
   Plus,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import {
   AuthRoute,
+  LegalDocId,
   PROMPT_CATEGORIES,
   PromptCategory,
   WorkspaceUser,
@@ -23,6 +25,7 @@ import { BrandIcon, RankSignalLogoMark } from './BrandMarks';
 interface AuthViewProps {
   route: AuthRoute;
   onNavigateAuth: (route: AuthRoute) => void;
+  onOpenLegal?: (doc: LegalDocId) => void;
   onBackToLanding: () => void;
   onEnterDemoWorkspace: (user: WorkspaceUser) => void;
   onGoogleSignIn: (isSignup: boolean) => Promise<void>;
@@ -33,6 +36,10 @@ interface AuthViewProps {
   onResendVerification?: () => Promise<void>;
   onCheckVerification?: () => Promise<void>;
   onCancelVerification?: () => Promise<void>;
+  pendingOtpEmail?: string | null;
+  onVerifyOtp?: (code: string) => Promise<void>;
+  onResendOtp?: () => Promise<void>;
+  onCancelOtp?: () => Promise<void>;
   authLoading?: boolean;
   googleLoading?: boolean;
   externalError?: string;
@@ -51,6 +58,7 @@ const SUGGESTED_COMPETITORS = ['Google', 'Microsoft', 'Adobe', 'HubSpot', 'Semru
 export function AuthView({
   route,
   onNavigateAuth,
+  onOpenLegal,
   onBackToLanding,
   onEnterDemoWorkspace,
   onGoogleSignIn,
@@ -61,6 +69,10 @@ export function AuthView({
   onResendVerification,
   onCheckVerification,
   onCancelVerification,
+  pendingOtpEmail = null,
+  onVerifyOtp,
+  onResendOtp,
+  onCancelOtp,
   authLoading = false,
   googleLoading = false,
   externalError = '',
@@ -71,6 +83,8 @@ export function AuthView({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpResent, setOtpResent] = useState(false);
   const [formError, setFormError] = useState('');
   const [resetSent, setResetSent] = useState(false);
   const [verificationResent, setVerificationResent] = useState(false);
@@ -204,7 +218,105 @@ export function AuthView({
       </header>
 
       <main className="flex-1 flex items-center justify-center px-4 py-8 sm:py-12">
-        {pendingVerificationEmail ? (
+        {pendingOtpEmail ? (
+          <div className="rs-view-enter w-full max-w-md bg-[#FFFDFB] border border-[#EDE4DA] rounded-2xl p-6 sm:p-8 shadow-[0_2px_12px_rgba(24,18,12,0.04)] text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-[#FCEEE2] border border-[#F5D3B8] flex items-center justify-center mx-auto">
+              <ShieldCheck className="w-6 h-6 text-[#D94A08]" />
+            </div>
+            <h1 className="font-display text-2xl font-extrabold text-[#0D1520]">
+              Enter your 6-digit login code
+            </h1>
+            <p className="text-sm text-[#4B5563] leading-relaxed">
+              We sent a one-time security code to{' '}
+              <strong className="text-[#0D1520]">{pendingOtpEmail}</strong>. Enter it below to
+              finish signing in.
+            </p>
+
+            {displayedError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 text-left">
+                {displayedError}
+              </div>
+            )}
+
+            {otpResent && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                Fresh 6-digit code sent via Resend. Check your inbox and spam folder.
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const cleaned = otpCode.replace(/\D/g, '').slice(0, 6);
+                if (cleaned.length !== 6) {
+                  setFormError('Enter the 6-digit code from your email.');
+                  return;
+                }
+                setFormError('');
+                await onVerifyOtp?.(cleaned);
+              }}
+              className="space-y-3 text-left"
+              noValidate
+            >
+              <div>
+                <label
+                  htmlFor={`${idPrefix}-otp-code`}
+                  className="block text-xs font-semibold text-[#374151] mb-1.5"
+                >
+                  6-digit verification code
+                </label>
+                <input
+                  id={`${idPrefix}-otp-code`}
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="w-full px-4 py-3 text-center text-2xl font-mono font-bold tracking-[0.45em] bg-white border border-[#E5DBD0] rounded-xl focus:outline-none focus:border-[#FF5A0A]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] disabled:opacity-60 rounded-xl cursor-pointer"
+              >
+                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Verify &amp; continue</span>
+              </button>
+            </form>
+
+            <div className="pt-1 space-y-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setOtpResent(false);
+                  setFormError('');
+                  await onResendOtp?.();
+                  setOtpResent(true);
+                }}
+                className="w-full px-4 py-2 text-xs font-semibold text-[#0D1520] bg-[#F5ECE3] hover:bg-[#ECE0D3] rounded-xl cursor-pointer"
+              >
+                Resend 6-digit code
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOtpCode('');
+                  setOtpResent(false);
+                  void onCancelOtp?.();
+                }}
+                className="text-xs font-medium text-[#5A6270] hover:text-[#0D1520] cursor-pointer"
+              >
+                Use a different account
+              </button>
+            </div>
+          </div>
+        ) : pendingVerificationEmail ? (
           <div className="rs-view-enter w-full max-w-md bg-[#FFFDFB] border border-[#EDE4DA] rounded-2xl p-6 sm:p-8 shadow-[0_2px_12px_rgba(24,18,12,0.04)] text-center space-y-4">
             <div className="w-12 h-12 rounded-2xl bg-[#FCEEE2] border border-[#F5D3B8] flex items-center justify-center mx-auto">
               <MailCheck className="w-6 h-6 text-[#D94A08]" />
@@ -478,7 +590,7 @@ export function AuthView({
                   <Sparkles className="w-4 h-4 text-[#FF5A0A] shrink-0 mt-0.5" />
                   <span>
                     Your workspace starts on the <strong>$0 Free plan</strong> (1 website, 5 tracked
-                    prompts, 15 live NVIDIA NIM checks/month). Upgrade anytime in Settings.
+                    prompts, 15 live AI checks/month). Upgrade anytime in Settings.
                   </span>
                 </div>
               </div>
@@ -625,7 +737,7 @@ export function AuthView({
                 <p className="mt-1.5 text-sm text-[#4B5563]">
                   {route === 'login'
                     ? 'Sign in to access your AI search visibility workspace.'
-                    : 'Start free with 15 monthly NVIDIA NIM visibility checks and upgrade anytime.'}
+                    : 'Start free with 15 monthly AI visibility checks and upgrade anytime.'}
                 </p>
 
                 {/* Google Login UI (Firebase Auth) */}
@@ -784,6 +896,36 @@ export function AuthView({
                       </>
                     )}
                   </p>
+
+                  {onOpenLegal && (
+                    <p className="text-[11px] text-[#6B7280] leading-relaxed">
+                      By continuing, you agree to our{' '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('terms')}
+                        className="underline underline-offset-2 hover:text-[#0D1520] cursor-pointer"
+                      >
+                        Terms of Service
+                      </button>
+                      ,{' '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('privacy')}
+                        className="underline underline-offset-2 hover:text-[#0D1520] cursor-pointer"
+                      >
+                        Privacy Policy
+                      </button>
+                      , and{' '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('refund')}
+                        className="underline underline-offset-2 hover:text-[#0D1520] cursor-pointer"
+                      >
+                        Refund Policy
+                      </button>
+                      .
+                    </p>
+                  )}
                 </div>
               </>
             )}

@@ -30,14 +30,14 @@ interface SourcesViewProps {
   brandName: string;
   selectedSourceId: string;
   onSelectSource: (sourceId: string) => void;
-  onOpenAudit: (contextNote?: string) => void;
+  onOpenReports: () => void;
 }
 
 export function SourcesView({
   brandName,
   selectedSourceId,
   onSelectSource,
-  onOpenAudit,
+  onOpenReports,
 }: SourcesViewProps) {
   const [timeRange, setTimeRange] = useState<TimeRange>('30d');
   const [subTab, setSubTab] = useState<'citations' | 'urls' | 'insights'>('citations');
@@ -492,9 +492,7 @@ export function SourcesView({
                         {insight.ctaLabel && (
                           <button
                             type="button"
-                            onClick={() =>
-                              onOpenAudit(`${insight.ctaLabel} (${activeSource.domain})`)
-                            }
+                            onClick={onOpenReports}
                             className="group inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] rounded-xl transition-all duration-150 cursor-pointer"
                           >
                             <span>{insight.ctaLabel}</span>

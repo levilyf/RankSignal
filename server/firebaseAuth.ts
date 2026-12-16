@@ -250,37 +250,65 @@ export async function countUserMonthlyRunsViaFirestoreRest(params: {
         structuredQuery: {
           from: [{ collectionId: 'monitoringRuns' }],
           where: {
-            compositeFilter: {
-              op: 'AND',
-              filters: [
-                {
-                  fieldFilter: {
-                    field: { fieldPath: 'ownerId' },
-                    op: 'EQUAL',
-                    value: { stringValue: params.uid },
-                  },
-                },
-                {
-                  fieldFilter: {
-                    field: { fieldPath: 'createdAt' },
-                    op: 'GREATER_THAN_OR_EQUAL',
-                    value: { timestampValue: params.monthStartIso },
-                  },
-                },
-              ],
+            fieldFilter: {
+              field: { fieldPath: 'ownerId' },
+              op: 'EQUAL',
+              value: { stringValue: params.uid },
             },
           },
           select: { fields: [{ fieldPath: 'ownerId' }] },
-          limit: 50,
+          limit: 200,
         },
       }),
     });
 
     if (!res.ok) return null;
-    const rows = (await res.json()) as { document?: unknown }[];
+    const rows = (await res.json()) as {
+      document?: { createTime?: string; updateTime?: string };
+    }[];
     if (!Array.isArray(rows)) return null;
-    return rows.filter((row) => Boolean(row.document)).length;
+    const monthStartMs = Date.parse(params.monthStartIso);
+    return rows.filter((row) => {
+      if (!row.document) return false;
+      const ts = Date.parse(row.document.createTime || row.document.updateTime || '');
+      return Number.isFinite(ts) ? ts >= monthStartMs : true;
+    }).length;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Checks whether the verified caller has an /admins/{uid} document using their own
+ * Firebase ID token via Firestore REST API (zero IAM required).
+ */
+export async function checkFirestoreAdminGrantViaRest(params: {
+  idToken: string;
+  uid: string;
+  projectId?: string;
+  databaseId?: string;
+  fetchFn?: typeof fetch;
+}): Promise<boolean> {
+  const projectId = (params.projectId || getDefaultFirebaseProjectId()).trim();
+  const databaseId = (params.databaseId || getDefaultFirestoreDatabaseId()).trim();
+  if (!projectId || !databaseId || !params.idToken) return false;
+
+  const fetchFn = params.fetchFn ?? fetch;
+  const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents/admins/${encodeURIComponent(
+    params.uid
+  )}`;
+
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${params.idToken}`,
+      },
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }

@@ -20,6 +20,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'rudrathod.69@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
     function isOwner(userId) {
       return isVerifiedUser() && request.auth.uid == userId;
     }
@@ -67,8 +74,8 @@ service cloud.firestore {
           'planId', 'billingCycle', 'activeWebsiteId', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
-        && data.uid == request.auth.uid
         && data.uid == userId
+        && (data.uid == request.auth.uid || isAdmin())
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
         && isValidEmail(data.email)
         && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
@@ -202,13 +209,49 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAdminGrant(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'note', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == adminUid
+        && isValidEmail(data.email)
+        && isValidEmail(data.grantedBy)
+        && data.grantedBy == request.auth.token.email
+        && (!('note' in data) || (data.note is string && data.note.size() >= 1 && data.note.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -----------------------------------------------------------------------
     // Collection Rules
     // -----------------------------------------------------------------------
+    match /admins/{adminUid} {
+      // Only the verified user checking their own grant or a verified Admin can read admin grants.
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isAdmin()
+        && isValidId(adminUid)
+        && isValidAdminGrant(incoming(), adminUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(adminUid)
+        && isValidAdminGrant(incoming(), adminUid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'grantedBy', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+
     match /users/{userId} {
-      // PII-isolated: only the verified owner can read their own profile. Never allow list.
-      allow get: if isOwner(userId) && isValidId(userId);
-      allow list: if false;
+      // PII-isolated: only the verified owner or verified Founder Admin can read profile.
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
 
       allow create: if isOwner(userId)
         && isValidId(userId)
@@ -218,31 +261,32 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isOwner(userId)
-        && isValidId(userId)
+      allow update: if isValidId(userId)
         && isValidUserWorkspace(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().email == existing().email
-        && incoming().planId == existing().planId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Update profile & workspace info
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'updatedAt']) ||
-          // Action: Update billing cycle preference (planId is server/billing-managed)
-          incoming().diff(existing()).affectedKeys().hasOnly(['billingCycle', 'updatedAt']) ||
-          // Action: Switch active tracked website
-          incoming().diff(existing()).affectedKeys().hasOnly(['activeWebsiteId', 'updatedAt']) ||
-          // Action: Full workspace sync on reset/onboarding
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'billingCycle', 'activeWebsiteId', 'updatedAt'])
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'billingCycle', 'role', 'updatedAt'])) ||
+          (isOwner(userId) && incoming().planId == existing().planId && (
+            // Action: Update profile & workspace info
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'updatedAt']) ||
+            // Action: Update billing cycle preference (planId is server/billing-managed)
+            incoming().diff(existing()).affectedKeys().hasOnly(['billingCycle', 'updatedAt']) ||
+            // Action: Switch active tracked website
+            incoming().diff(existing()).affectedKeys().hasOnly(['activeWebsiteId', 'updatedAt']) ||
+            // Action: Full workspace sync on reset/onboarding
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'billingCycle', 'activeWebsiteId', 'updatedAt'])
+          ))
         );
 
       allow delete: if false;
 
       // Tracked Websites Subcollection
       match /websites/{websiteId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(websiteId) && parentUserExists(userId);
-        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(websiteId) && parentUserExists(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || (isAdmin() && resource.data.ownerId == userId));
 
         allow create: if isOwner(userId)
           && isValidId(userId)
@@ -272,8 +316,8 @@ service cloud.firestore {
 
       // Tracked Prompts Subcollection
       match /prompts/{promptId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(promptId) && parentUserExists(userId);
-        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(promptId) && parentUserExists(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || (isAdmin() && resource.data.ownerId == userId));
 
         allow create: if isOwner(userId)
           && isValidId(userId)
@@ -303,8 +347,8 @@ service cloud.firestore {
 
       // Custom Competitors Subcollection
       match /competitors/{competitorId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(competitorId) && parentUserExists(userId);
-        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(competitorId) && parentUserExists(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || (isAdmin() && resource.data.ownerId == userId));
 
         allow create: if isOwner(userId)
           && isValidId(userId)
@@ -330,10 +374,10 @@ service cloud.firestore {
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(competitorId) && parentUserExists(userId);
       }
 
-      // Team Members Subcollection (PII-isolated strictly to workspace owner)
+      // Team Members Subcollection (PII-isolated strictly to workspace owner or Founder Admin)
       match /teamMembers/{memberId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(memberId) && parentUserExists(userId);
-        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(memberId) && parentUserExists(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || (isAdmin() && resource.data.ownerId == userId));
 
         allow create: if isOwner(userId)
           && isValidId(userId)
@@ -362,8 +406,8 @@ service cloud.firestore {
 
       // Live Monitoring Runs Subcollection (Immutable log of live grounded checks)
       match /monitoringRuns/{runId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(runId) && parentUserExists(userId);
-        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(runId) && parentUserExists(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || (isAdmin() && resource.data.ownerId == userId));
 
         allow create: if isOwner(userId)
           && isValidId(userId)

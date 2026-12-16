@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  validateAdminGrantDoc,
   validateCompetitorDoc,
   validatePromptDoc,
   validateTeamMemberDoc,
@@ -14,12 +15,16 @@ const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules')
 
 const AUTH_UID = 'uid_alice_12345';
 const AUTH_EMAIL = 'alice@ranksignal.io';
+const FOUNDER_EMAIL = 'rudrathod.69@gmail.com';
 const NOW = '2026-12-15T00:00:00Z';
 
-test('firestore.rules enforces Eight-Pillar security architecture and Free-plan bootstrap lock', () => {
+test('firestore.rules enforces Eight-Pillar security architecture, Free-plan lock, and verified Founder Admin', () => {
   assert.match(rulesText, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;/);
   assert.match(rulesText, /request\.auth\.token\.email_verified == true/);
-  assert.match(rulesText, /match \/users\/\{userId\}[\s\S]*allow list: if false;/);
+  assert.match(rulesText, /function isAdmin\(\)\s*\{\s*return isVerifiedUser\(\)/);
+  assert.match(rulesText, /rudrathod\.69@gmail\.com/);
+  assert.match(rulesText, /match \/admins\/\{adminUid\}/);
+  assert.match(rulesText, /match \/users\/\{userId\}[\s\S]*allow list: if isAdmin\(\);/);
   assert.match(rulesText, /incoming\(\)\.planId == 'free'/);
   assert.match(rulesText, /incoming\(\)\.planId == existing\(\)\.planId/);
   assert.match(rulesText, /incoming\(\)\.email == request\.auth\.token\.email/);
@@ -332,4 +337,47 @@ test('Dirty Dozen #11-12: rejects invalid Competitor bounds and forged TeamMembe
     AUTH_UID
   );
   assert.equal(badMember.valid, false);
+});
+
+test('AdminGrant enforces matching uid, valid email, and caller grantedBy integrity', () => {
+  const valid = validateAdminGrantDoc(
+    {
+      uid: AUTH_UID,
+      email: AUTH_EMAIL,
+      grantedBy: FOUNDER_EMAIL,
+      note: 'Co-founder access',
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    AUTH_UID,
+    FOUNDER_EMAIL
+  );
+  assert.equal(valid.valid, true);
+
+  const spoofedGrantor = validateAdminGrantDoc(
+    {
+      uid: AUTH_UID,
+      email: AUTH_EMAIL,
+      grantedBy: 'attacker@evil.com',
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    AUTH_UID,
+    FOUNDER_EMAIL
+  );
+  assert.equal(spoofedGrantor.valid, false);
+
+  const extraShadowField = validateAdminGrantDoc(
+    {
+      uid: AUTH_UID,
+      email: AUTH_EMAIL,
+      grantedBy: FOUNDER_EMAIL,
+      superRoot: true,
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    AUTH_UID,
+    FOUNDER_EMAIL
+  );
+  assert.equal(extraShadowField.valid, false);
 });

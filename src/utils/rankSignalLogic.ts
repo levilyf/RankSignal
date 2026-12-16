@@ -1,11 +1,14 @@
 import {
   AnswerTypeFilter,
+  AppSection,
+  AuthRoute,
   BASE_COMPETITORS,
   CITED_SOURCES,
   CitedSourceRecord,
   CompetitorRow,
   DISPLACED_PROMPTS,
   DisplacedPrompt,
+  LegalDocId,
   MAIN_VISIBILITY_SERIES,
   SparkPoint,
   TimeRange,
@@ -246,3 +249,66 @@ export function validateAuditForm(input: AuditFormInput): AuditValidation {
     errors,
   };
 }
+
+export type AppRootMode = 'marketing' | 'auth' | 'legal' | 'app';
+
+export interface ParsedAppRoute {
+  mode: AppRootMode;
+  authRoute: AuthRoute;
+  legalDoc: LegalDocId;
+  section: AppSection;
+  anchorId?: string;
+}
+
+const VALID_APP_SECTIONS: AppSection[] = [
+  'overview',
+  'visibility',
+  'prompts',
+  'competitors',
+  'citations',
+  'reports',
+  'settings',
+  'admin',
+];
+
+export function parseRouteFromHash(rawHash: string): ParsedAppRoute {
+  const hash = (rawHash || '').replace(/^#/, '').trim();
+  if (hash === '/login') {
+    return { mode: 'auth', authRoute: 'login', legalDoc: 'terms', section: 'overview' };
+  }
+  if (hash === '/signup') {
+    return { mode: 'auth', authRoute: 'signup', legalDoc: 'terms', section: 'overview' };
+  }
+  if (hash === '/forgot-password') {
+    return { mode: 'auth', authRoute: 'forgot-password', legalDoc: 'terms', section: 'overview' };
+  }
+  if (hash === '/onboarding') {
+    return { mode: 'auth', authRoute: 'onboarding', legalDoc: 'terms', section: 'overview' };
+  }
+  if (hash === '/terms') {
+    return { mode: 'legal', authRoute: 'login', legalDoc: 'terms', section: 'overview' };
+  }
+  if (hash === '/privacy') {
+    return { mode: 'legal', authRoute: 'login', legalDoc: 'privacy', section: 'overview' };
+  }
+  if (hash === '/refund' || hash === '/refund-policy') {
+    return { mode: 'legal', authRoute: 'login', legalDoc: 'refund', section: 'overview' };
+  }
+  if (hash.startsWith('/app')) {
+    const seg = hash.replace(/^\/app\/?/, '').split('/')[0] as AppSection;
+    const section = VALID_APP_SECTIONS.includes(seg) ? seg : 'overview';
+    return { mode: 'app', authRoute: 'login', legalDoc: 'terms', section };
+  }
+  const anchorId =
+    hash && !hash.startsWith('/') && ['top', 'features', 'how-it-works', 'pricing', 'faq'].includes(hash)
+      ? hash
+      : undefined;
+  return {
+    mode: 'marketing',
+    authRoute: 'login',
+    legalDoc: 'terms',
+    section: 'overview',
+    anchorId,
+  };
+}
+

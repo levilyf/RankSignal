@@ -236,7 +236,7 @@ export function VisibilityView({
         </div>
       </div>
 
-      {/* Live AI Prompt Check Runner (Gemini + NVIDIA NIM) */}
+      {/* Live AI Prompt Check Runner */}
       <div className="bg-[#FFFDFB] border border-[#EDE4DA] rounded-2xl p-4 sm:p-5 space-y-3 shadow-[0_1px_6px_rgba(24,18,12,0.03)]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#0D1520]">
@@ -323,7 +323,7 @@ export function VisibilityView({
         {isFreePlan && (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F2EAE1] text-xs text-[#5A6270]">
             <span className="tabular-nums">
-              Free plan NVIDIA NIM quota:{' '}
+              Free plan check quota:{' '}
               <strong className={atLiveCheckCap ? 'text-[#D94A08]' : 'text-[#0D1520]'}>
                 {liveChecksUsed} / {liveChecksLimit} manual checks used
               </strong>{' '}
@@ -335,7 +335,7 @@ export function VisibilityView({
                 onClick={onOpenBilling}
                 className="font-semibold text-[#D94A08] hover:underline cursor-pointer"
               >
-                Upgrade for weekly multi-engine tracking →
+                Upgrade for daily multi-engine tracking →
               </button>
             )}
           </div>

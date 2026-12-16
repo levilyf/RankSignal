@@ -11,26 +11,30 @@ export interface NvidiaNimEngineSpec {
   id: NvidiaNimEngineId;
   label: string;
   defaultModel: string;
+  fallbackModels: string[];
   envOverrideKey: 'NVIDIA_NEMOTRON_MODEL' | 'NVIDIA_MINIMAX_MODEL' | 'NVIDIA_DEEPSEEK_MODEL';
 }
 
 export const NVIDIA_NIM_ENGINES: Record<NvidiaNimEngineId, NvidiaNimEngineSpec> = {
   nemotron: {
     id: 'nemotron',
-    label: 'NVIDIA Nemotron',
+    label: 'Nemotron',
     defaultModel: 'nvidia/llama-3.1-nemotron-70b-instruct',
+    fallbackModels: ['nvidia/llama-3.3-nemotron-super-49b-v1.5', 'meta/llama-3.1-70b-instruct'],
     envOverrideKey: 'NVIDIA_NEMOTRON_MODEL',
   },
   minimax: {
     id: 'minimax',
-    label: 'MiniMax (NIM)',
+    label: 'MiniMax',
     defaultModel: 'minimaxai/minimax-m3.1-flash',
+    fallbackModels: ['minimaxai/minimax-m2.5'],
     envOverrideKey: 'NVIDIA_MINIMAX_MODEL',
   },
   deepseek: {
     id: 'deepseek',
-    label: 'DeepSeek (NIM)',
+    label: 'DeepSeek R1',
     defaultModel: 'deepseek-ai/deepseek-r1',
+    fallbackModels: ['deepseek-ai/deepseek-r1-0528'],
     envOverrideKey: 'NVIDIA_DEEPSEEK_MODEL',
   },
 };
@@ -128,7 +132,7 @@ export function classifyNvidiaError(error: unknown): NvidiaNimErrorInfo {
         status: 503,
         code: 'MISSING_NVIDIA_KEY',
         message:
-          'NVIDIA NIM requires NVIDIA_API_KEY on the server. Add your NIM key in Settings > Secrets or Cloudflare Worker Secrets.',
+          'This AI engine is not configured on the server right now.',
       };
     }
 
@@ -138,7 +142,7 @@ export function classifyNvidiaError(error: unknown): NvidiaNimErrorInfo {
         status: 502,
         code: 'API_KEY_INVALID',
         message:
-          'NVIDIA NIM rejected the configured NVIDIA_API_KEY. Verify your key in Settings > Secrets.',
+          'The configured AI engine credentials were rejected. Please try again later.',
       };
     }
 
@@ -147,7 +151,7 @@ export function classifyNvidiaError(error: unknown): NvidiaNimErrorInfo {
         status: 400,
         code: 'MODEL_NOT_FOUND',
         message:
-          'The selected NVIDIA NIM model ID was not found on your account. You can override it via NVIDIA_NEMOTRON_MODEL or NVIDIA_MINIMAX_MODEL.',
+          'The selected AI model is unavailable on this account.',
       };
     }
 
@@ -156,7 +160,7 @@ export function classifyNvidiaError(error: unknown): NvidiaNimErrorInfo {
         status: 429,
         code: 'RATE_LIMITED',
         message:
-          'NVIDIA NIM rate limit reached. Wait a moment and try again.',
+          'AI engine rate limit reached. Wait a moment and try again.',
       };
     }
   }
@@ -164,7 +168,7 @@ export function classifyNvidiaError(error: unknown): NvidiaNimErrorInfo {
   return {
     status: 502,
     code: 'UPSTREAM_ERROR',
-    message: 'NVIDIA NIM API is temporarily unavailable. Please try again shortly.',
+    message: 'This AI engine is temporarily unavailable. Please try again shortly.',
   };
 }
 
@@ -189,75 +193,93 @@ export async function callNvidiaNimChat(options: {
     throw err;
   }
 
-  const model = resolveNvidiaModel(options.engineId, options.envOverrides);
-  const bodyPayload: Record<string, unknown> = {
-    model,
-    messages: [
-      { role: 'system', content: options.systemInstruction },
-      { role: 'user', content: options.userPrompt },
-    ],
-    temperature: options.temperature ?? 0.2,
-    max_tokens: options.maxTokens ?? 700,
-    stream: false,
-  };
+  const primaryModel = resolveNvidiaModel(options.engineId, options.envOverrides);
+  const spec = NVIDIA_NIM_ENGINES[options.engineId];
+  const candidateModels =
+    primaryModel === spec.defaultModel
+      ? [primaryModel, ...spec.fallbackModels]
+      : [primaryModel];
 
-  if (options.responseFormatJson) {
-    bodyPayload.response_format = { type: 'json_object' };
-  }
-
-  let attempt = 0;
   let lastError: unknown;
 
-  while (attempt <= 1) {
-    try {
-      const response = await fetch(NVIDIA_NIM_CHAT_URL, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(25_000),
-      });
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
+    const model = candidateModels[mIdx];
+    const bodyPayload: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: 'system', content: options.systemInstruction },
+        { role: 'user', content: options.userPrompt },
+      ],
+      temperature: options.temperature ?? 0.2,
+      max_tokens: options.maxTokens ?? 700,
+      stream: false,
+    };
 
-      if (!response.ok) {
-        const errText = await response.text().catch(() => '');
-        const err = new Error(errText || `NVIDIA NIM HTTP ${response.status}`) as Error & {
-          statusCode?: number;
+    if (options.responseFormatJson) {
+      bodyPayload.response_format = { type: 'json_object' };
+    }
+
+    let attempt = 0;
+    let tryNextModel = false;
+
+    while (attempt <= 1) {
+      try {
+        const response = await fetch(NVIDIA_NIM_CHAT_URL, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(bodyPayload),
+          signal: AbortSignal.timeout(25_000),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          const err = new Error(errText || `NVIDIA NIM HTTP ${response.status}`) as Error & {
+            statusCode?: number;
+          };
+          err.statusCode = response.status;
+          if ((response.status === 404 || response.status === 410) && mIdx < candidateModels.length - 1) {
+            lastError = err;
+            tryNextModel = true;
+            break;
+          }
+          if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt === 0) {
+            lastError = err;
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          throw err;
+        }
+
+        const data = (await response.json()) as {
+          choices?: Array<{
+            message?: {
+              content?: string | null;
+            };
+          }>;
         };
-        err.statusCode = response.status;
-        if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt === 0) {
-          lastError = err;
+
+        const rawContent = data.choices?.[0]?.message?.content ?? '';
+        return {
+          text: stripThinkingBlocks(String(rawContent)),
+          model,
+        };
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0 && error instanceof TypeError) {
           attempt += 1;
           await new Promise((r) => setTimeout(r, 400));
           continue;
         }
-        throw err;
+        throw error;
       }
-
-      const data = (await response.json()) as {
-        choices?: Array<{
-          message?: {
-            content?: string | null;
-          };
-        }>;
-      };
-
-      const rawContent = data.choices?.[0]?.message?.content ?? '';
-      return {
-        text: stripThinkingBlocks(String(rawContent)),
-        model,
-      };
-    } catch (error) {
-      lastError = error;
-      if (attempt === 0 && error instanceof TypeError) {
-        attempt += 1;
-        await new Promise((r) => setTimeout(r, 400));
-        continue;
-      }
-      throw error;
     }
+
+    if (tryNextModel) continue;
   }
 
   throw lastError;

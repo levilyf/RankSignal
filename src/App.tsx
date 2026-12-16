@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, User } from 'firebase/auth';
+import { AdminView } from './components/AdminView';
 import { AppShell } from './components/AppShell';
 import { AuthView } from './components/AuthView';
 import { CompetitorsView } from './components/CompetitorsView';
-import { FreeAuditModal } from './components/FreeAuditModal';
 import { HomeView } from './components/HomeView';
+import { LegalView } from './components/LegalView';
+import { MarketingHeader } from './components/MarketingHeader';
 import { OverviewView } from './components/OverviewView';
 import { PromptsView } from './components/PromptsView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsTab, SettingsView } from './components/SettingsView';
+import { SiteFooter } from './components/SiteFooter';
 import { SourcesView } from './components/SourcesView';
 import { VisibilityView } from './components/VisibilityView';
 import {
@@ -20,6 +23,7 @@ import {
   INITIAL_PROMPTS,
   INITIAL_TEAM_MEMBERS,
   INITIAL_WEBSITES,
+  LegalDocId,
   LIVE_ENGINE_OPTIONS,
   LiveAiEngineId,
   PRICING_PLANS,
@@ -36,9 +40,12 @@ import {
   type BillingStatusResponse,
   createBillingCheckout,
   fetchBillingStatus,
-  type LiveAuditResponse,
   openBillingPortal,
   runLiveVisibilityCheck,
+  sendLoginOtp,
+  sendWelcomeEmail,
+  syncWorkspaceSchedule,
+  verifyLoginOtp,
 } from './lib/apiClient';
 import {
   auth,
@@ -51,6 +58,7 @@ import {
   updateProfile,
 } from './lib/firebase';
 import {
+  checkCurrentUserFirestoreAdminGrant,
   createCompetitorInCloud,
   createMonitoringRunInCloud,
   createPromptInCloud,
@@ -64,8 +72,7 @@ import {
   updatePromptStatusInCloud,
   updateUserWorkspaceInCloud,
 } from './lib/workspaceRepository';
-
-type RootMode = 'marketing' | 'auth' | 'app';
+import { AppRootMode, ParsedAppRoute, parseRouteFromHash } from './utils/rankSignalLogic';
 
 interface StoredWorkspaceState {
   user: WorkspaceUser;
@@ -78,39 +85,11 @@ interface StoredWorkspaceState {
 
 const STORAGE_KEY = 'ranksignal_workspace_v2';
 
-const VALID_SECTIONS: AppSection[] = [
-  'overview',
-  'visibility',
-  'prompts',
-  'competitors',
-  'citations',
-  'reports',
-  'settings',
-];
-
-function parseRouteFromLocation(): {
-  mode: RootMode;
-  authRoute: AuthRoute;
-  section: AppSection;
-} {
+function parseRouteFromLocation(): ParsedAppRoute {
   if (typeof window === 'undefined') {
-    return { mode: 'marketing', authRoute: 'login', section: 'overview' };
+    return { mode: 'marketing', authRoute: 'login', legalDoc: 'terms', section: 'overview' };
   }
-  const hash = window.location.hash.replace(/^#/, '');
-  if (hash === '/login') return { mode: 'auth', authRoute: 'login', section: 'overview' };
-  if (hash === '/signup') return { mode: 'auth', authRoute: 'signup', section: 'overview' };
-  if (hash === '/forgot-password') {
-    return { mode: 'auth', authRoute: 'forgot-password', section: 'overview' };
-  }
-  if (hash === '/onboarding') {
-    return { mode: 'auth', authRoute: 'onboarding', section: 'overview' };
-  }
-  if (hash.startsWith('/app')) {
-    const seg = hash.replace(/^\/app\/?/, '').split('/')[0] as AppSection;
-    const section = VALID_SECTIONS.includes(seg) ? seg : 'overview';
-    return { mode: 'app', authRoute: 'login', section };
-  }
-  return { mode: 'marketing', authRoute: 'login', section: 'overview' };
+  return parseRouteFromHash(window.location.hash);
 }
 
 function loadStoredWorkspace(): StoredWorkspaceState {
@@ -196,8 +175,9 @@ export default function App() {
   const initialRoute = parseRouteFromLocation();
   const initialStore = loadStoredWorkspace();
 
-  const [mode, setMode] = useState<RootMode>(initialRoute.mode);
+  const [mode, setMode] = useState<AppRootMode>(initialRoute.mode);
   const [authRoute, setAuthRoute] = useState<AuthRoute>(initialRoute.authRoute);
+  const [legalDoc, setLegalDoc] = useState<LegalDocId>(initialRoute.legalDoc);
   const [appSection, setAppSection] = useState<AppSection>(initialRoute.section);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
 
@@ -207,16 +187,20 @@ export default function App() {
   const [googleLoading, setGoogleLoading] = useState(false);
   const [authError, setAuthError] = useState('');
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [pendingOtpEmail, setPendingOtpEmail] = useState<string | null>(null);
   const [fatalCloudError, setFatalCloudError] = useState<Error | null>(null);
 
   const [billingStatus, setBillingStatus] = useState<BillingStatusResponse | null>(null);
+  const [hasFirestoreAdminGrant, setHasFirestoreAdminGrant] = useState(false);
   const [billingBusyPlan, setBillingBusyPlan] = useState<PricingPlan['id'] | null>(null);
   const [billingPortalLoading, setBillingPortalLoading] = useState(false);
   const [billingError, setBillingError] = useState('');
   const [billingReturnBanner, setBillingReturnBanner] = useState('');
 
   const pendingSignupFlowRef = useRef(false);
-  const currentModeRef = useRef<RootMode>(mode);
+  const requiresOtpOnLoginRef = useRef(false);
+  const pendingOtpUserRef = useRef<User | null>(null);
+  const currentModeRef = useRef<AppRootMode>(mode);
   currentModeRef.current = mode;
 
   const [user, setUser] = useState<WorkspaceUser>(initialStore.user);
@@ -234,9 +218,6 @@ export default function App() {
   const [selectedSourceId, setSelectedSourceId] = useState<string>('g2');
   const [openCreatePromptFlag, setOpenCreatePromptFlag] = useState(false);
 
-  const [auditModalOpen, setAuditModalOpen] = useState(false);
-  const [auditContextNote, setAuditContextNote] = useState<string | undefined>(undefined);
-
   if (fatalCloudError) {
     throw fatalCloudError;
   }
@@ -248,13 +229,21 @@ export default function App() {
     : user.planId;
   const activePlan =
     PRICING_PLANS.find((p) => p.id === effectivePlanId) ?? PRICING_PLANS[0];
+  const isAdmin = Boolean(
+    firebaseUser &&
+      firebaseUser.emailVerified &&
+      (billingStatus?.isAdmin ||
+        hasFirestoreAdminGrant ||
+        firebaseUser.email?.toLowerCase() === 'rudrathod.69@gmail.com')
+  );
 
   const enterApp = (section: AppSection = 'overview', sourceId?: string, nextSettingsTab?: SettingsTab) => {
+    const safeSection: AppSection = section === 'admin' && !isAdmin ? 'overview' : section;
     setMode('app');
-    setAppSection(section);
+    setAppSection(safeSection);
     if (sourceId) setSelectedSourceId(sourceId);
     if (nextSettingsTab) setSettingsTab(nextSettingsTab);
-    window.history.pushState(null, '', `#/app/${section}`);
+    window.history.pushState(null, '', `#/app/${safeSection}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -263,6 +252,13 @@ export default function App() {
     setMode('auth');
     setAuthRoute(route);
     window.history.pushState(null, '', `#/${route}`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openLegal = (doc: LegalDocId) => {
+    setMode('legal');
+    setLegalDoc(doc);
+    window.history.pushState(null, '', `#/${doc}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -287,8 +283,33 @@ export default function App() {
   }, []);
 
   const hydrateVerifiedUserWorkspace = useCallback(async (fbUser: User) => {
-    setFirebaseUser(fbUser);
     setPendingVerificationEmail(null);
+
+    if (requiresOtpOnLoginRef.current) {
+      setAuthLoading(true);
+      try {
+        const otpRes = await sendLoginOtp();
+        if (otpRes.required && otpRes.sent) {
+          pendingOtpUserRef.current = fbUser;
+          setPendingOtpEmail(otpRes.maskedEmail || fbUser.email || 'your email');
+          if (currentModeRef.current !== 'auth') {
+            setMode('auth');
+            setAuthRoute('login');
+          }
+          setAuthLoading(false);
+          return;
+        }
+      } catch {
+        // Non-fatal: do not permanently lock user out if OTP check endpoint transiently fails
+      } finally {
+        requiresOtpOnLoginRef.current = false;
+        setAuthLoading(false);
+      }
+    }
+
+    setPendingOtpEmail(null);
+    pendingOtpUserRef.current = null;
+    setFirebaseUser(fbUser);
     setCloudSyncing(true);
     try {
       const snapshot = await loadOrBootstrapUserWorkspace(fbUser);
@@ -300,17 +321,29 @@ export default function App() {
       setTeam(snapshot.team);
       setLiveRuns(snapshot.liveRuns);
 
-      // Sync authoritative billing entitlement & usage from backend
-      try {
-        const status = await fetchBillingStatus();
+      if (snapshot.isNewAccount) {
+        void sendWelcomeEmail({
+          name: snapshot.user.name,
+          workspaceName: snapshot.user.workspaceName,
+        }).catch(() => undefined);
+      }
+
+      // Sync authoritative billing entitlement, usage & admin grant status
+      const [statusResult, firestoreAdminResult] = await Promise.allSettled([
+        fetchBillingStatus(),
+        checkCurrentUserFirestoreAdminGrant(fbUser.uid),
+      ]);
+      if (statusResult.status === 'fulfilled') {
+        const status = statusResult.value;
         setBillingStatus(status);
         setUser((prev) => ({
           ...prev,
           planId: status.entitlement.planId,
         }));
-      } catch {
-        // Non-fatal if billing endpoint unavailable
       }
+      setHasFirestoreAdminGrant(
+        firestoreAdminResult.status === 'fulfilled' ? firestoreAdminResult.value : false
+      );
 
       if (currentModeRef.current === 'auth') {
         if (snapshot.isNewAccount || pendingSignupFlowRef.current) {
@@ -357,6 +390,7 @@ export default function App() {
       if (!fbUser) {
         setFirebaseUser(null);
         setBillingStatus(null);
+        setHasFirestoreAdminGrant(false);
         setPendingVerificationEmail(null);
         setCloudSyncing(false);
         return;
@@ -365,6 +399,8 @@ export default function App() {
       if (!fbUser.emailVerified) {
         // Never hit Firestore before email_verified == true (rules enforce email_verified == true)
         setFirebaseUser(null);
+        setBillingStatus(null);
+        setHasFirestoreAdminGrant(false);
         setPendingVerificationEmail(fbUser.email || 'your email');
         if (currentModeRef.current !== 'auth') {
           setMode('auth');
@@ -382,6 +418,35 @@ export default function App() {
       unsubscribe();
     };
   }, [hydrateVerifiedUserWorkspace]);
+
+  // Keep automated daily 12:00 AM schedule synchronized for cloud accounts
+  useEffect(() => {
+    if (!firebaseUser || !firebaseUser.emailVerified) return;
+    const activeSite =
+      websites.find((site) => site.id === activeWebsiteId) ?? websites[0];
+    if (!activeSite || !activeSite.brandName || !activeSite.domain) return;
+
+    const timer = window.setTimeout(() => {
+      const activePrompts = prompts
+        .filter((p) => p.status === 'Active')
+        .map((p) => ({
+          id: p.id,
+          prompt: p.prompt,
+          preferredEngine: p.engines[0],
+        }));
+
+      void syncWorkspaceSchedule({
+        brandName: activeSite.brandName,
+        domain: activeSite.domain,
+        competitors: extraCompetitors.map((c) => c.name),
+        activePrompts,
+      }).catch(() => {
+        // Non-blocking background sync
+      });
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [firebaseUser, websites, activeWebsiteId, prompts, extraCompetitors]);
 
   // Persist local demo workspace customizations when not signed in to Firebase
   useEffect(() => {
@@ -408,12 +473,39 @@ export default function App() {
       setMode(next.mode);
       if (next.mode === 'auth') {
         setAuthRoute(next.authRoute);
+      } else if (next.mode === 'legal') {
+        setLegalDoc(next.legalDoc);
       } else if (next.mode === 'app') {
         setAppSection(next.section);
+      } else if (next.mode === 'marketing' && next.anchorId) {
+        const anchor = next.anchorId;
+        window.requestAnimationFrame(() => {
+          document.getElementById(anchor)?.scrollIntoView({ behavior: 'smooth' });
+        });
       }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  // Resolve canonical URL and OpenGraph URL dynamically for the active deployment origin
+  useEffect(() => {
+    const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
+    let canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.rel = 'canonical';
+      document.head.appendChild(canonical);
+    }
+    canonical.href = canonicalUrl;
+
+    let ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (!ogUrl) {
+      ogUrl = document.createElement('meta');
+      ogUrl.setAttribute('property', 'og:url');
+      document.head.appendChild(ogUrl);
+    }
+    ogUrl.content = canonicalUrl;
   }, []);
 
   const runCloudMutation = (task: () => Promise<void>) => {
@@ -432,10 +524,12 @@ export default function App() {
     setAuthError('');
     setGoogleLoading(true);
     pendingSignupFlowRef.current = isSignup;
+    requiresOtpOnLoginRef.current = !isSignup;
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (error) {
       pendingSignupFlowRef.current = false;
+      requiresOtpOnLoginRef.current = false;
       const code =
         typeof error === 'object' && error !== null && 'code' in error
           ? String((error as { code?: unknown }).code)
@@ -461,12 +555,15 @@ export default function App() {
     setAuthError('');
     setAuthLoading(true);
     pendingSignupFlowRef.current = false;
+    requiresOtpOnLoginRef.current = true;
     try {
       const cred = await signInWithEmailAndPassword(auth, email, password);
       if (!cred.user.emailVerified) {
+        requiresOtpOnLoginRef.current = false;
         setPendingVerificationEmail(cred.user.email || email);
       }
     } catch (error) {
+      requiresOtpOnLoginRef.current = false;
       setAuthError(mapFirebaseAuthError(error, 'Unable to sign in. Please try again.'));
     } finally {
       setAuthLoading(false);
@@ -544,8 +641,49 @@ export default function App() {
   const handleCancelVerification = async () => {
     await signOutSafely();
     setPendingVerificationEmail(null);
+    setPendingOtpEmail(null);
+    pendingOtpUserRef.current = null;
+    requiresOtpOnLoginRef.current = false;
     setAuthError('');
     openAuth('login');
+  };
+
+  const handleVerifyOtp = async (code: string) => {
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await verifyLoginOtp(code);
+      requiresOtpOnLoginRef.current = false;
+      setPendingOtpEmail(null);
+      const nextUser = pendingOtpUserRef.current || auth.currentUser;
+      pendingOtpUserRef.current = null;
+      if (nextUser) {
+        await hydrateVerifiedUserWorkspace(nextUser);
+      }
+    } catch (error) {
+      setAuthError(
+        error instanceof Error ? error.message : 'Unable to verify the 6-digit login code.'
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      const res = await sendLoginOtp();
+      if (res.maskedEmail) {
+        setPendingOtpEmail(res.maskedEmail);
+      }
+    } catch (error) {
+      setAuthError(
+        error instanceof Error ? error.message : 'Unable to resend your login code right now.'
+      );
+    } finally {
+      setAuthLoading(false);
+    }
   };
 
   const handleSignOut = async () => {
@@ -553,6 +691,10 @@ export default function App() {
       await signOutSafely();
       setFirebaseUser(null);
       setBillingStatus(null);
+      setHasFirestoreAdminGrant(false);
+      setPendingOtpEmail(null);
+      pendingOtpUserRef.current = null;
+      requiresOtpOnLoginRef.current = false;
       setLiveRuns([]);
       const localStore = loadStoredWorkspace();
       setUser(localStore.user);
@@ -563,11 +705,6 @@ export default function App() {
       setTeam(localStore.team);
     }
     openAuth('login');
-  };
-
-  const handleOpenAudit = (contextNote?: string) => {
-    setAuditContextNote(contextNote);
-    setAuditModalOpen(true);
   };
 
   const handleSelectWebsite = (nextId: string) => {
@@ -677,7 +814,7 @@ export default function App() {
   ): Promise<{ promptText: string; answer: SimulatedAiAnswer }> => {
     if (!firebaseUser) {
       throw new Error(
-        'Sign in with a free RankSignal account to run live AI checks (15 free NVIDIA NIM checks/month included).'
+        'Sign in with a free RankSignal account to run live AI checks (15 free monthly checks included).'
       );
     }
 
@@ -686,14 +823,14 @@ export default function App() {
 
     if (effectivePlanId === 'free' && selectedEngine === 'gemini') {
       throw new Error(
-        'Web-grounded Gemini Search is included on Starter and above. On the Free plan, run manual checks on NVIDIA Nemotron, MiniMax, or DeepSeek R1.'
+        'Web-grounded Gemini Search is included on Starter and above. On the Free plan, run manual checks on Nemotron, MiniMax, or DeepSeek R1.'
       );
     }
 
     const usedCount = Math.max(liveRuns.length, billingStatus?.usage?.used ?? 0);
     if (effectivePlanId === 'free' && usedCount >= activePlan.monthlyAnswers) {
       throw new Error(
-        `You reached the ${activePlan.monthlyAnswers} monthly NVIDIA NIM live check cap on the Free plan. Upgrade in Settings → Billing for automated weekly monitoring.`
+        `You reached the ${activePlan.monthlyAnswers} monthly live check cap on the Free plan. Upgrade in Settings → Billing for automated daily monitoring.`
       );
     }
 
@@ -792,48 +929,6 @@ export default function App() {
     runCloudMutation(() => createMonitoringRunInCloud(uid, runRecord));
 
     return { promptText: result.prompt, answer: liveAnswer };
-  };
-
-  const handleAuditCompleted = (
-    nextBrand: string,
-    nextDomain: string,
-    liveResult?: LiveAuditResponse
-  ) => {
-    handleAddWebsite(
-      nextBrand,
-      nextDomain,
-      'B2B SaaS',
-      liveResult
-        ? {
-            visibilityScore: liveResult.visibilityScore,
-            mentionRate: liveResult.mentionRate,
-            shareOfVoice: liveResult.shareOfVoice,
-          }
-        : undefined
-    );
-
-    if (liveResult) {
-      const runRecord: LiveMonitoringRunRecord = {
-        id: `audit-${Date.now()}`,
-        prompt: liveResult.auditPrompt,
-        brandName: liveResult.brandName,
-        domain: liveResult.domain,
-        engine: liveResult.engine ?? 'gemini',
-        brandMentioned: liveResult.brandMentioned,
-        rankPosition: liveResult.rankPosition,
-        sentiment: liveResult.sentiment,
-        topCompetitor: liveResult.topCompetitor,
-        excerpt: liveResult.excerpt,
-        citedUrls: liveResult.citedUrls,
-        checkedAt: 'Live audit · Just now',
-        liveGrounded: true,
-      };
-      setLiveRuns((prev) => [runRecord, ...prev]);
-      if (firebaseUser) {
-        const uid = firebaseUser.uid;
-        runCloudMutation(() => createMonitoringRunInCloud(uid, runRecord));
-      }
-    }
   };
 
   const handleRemoveWebsite = (id: string) => {
@@ -1020,6 +1115,7 @@ export default function App() {
         externalError={authError}
         pendingVerificationEmail={pendingVerificationEmail}
         onNavigateAuth={openAuth}
+        onOpenLegal={openLegal}
         onBackToLanding={returnToMarketing}
         onGoogleSignIn={handleGoogleSignIn}
         onEmailSignIn={handleEmailSignIn}
@@ -1028,6 +1124,10 @@ export default function App() {
         onResendVerification={handleResendVerification}
         onCheckVerification={handleCheckVerification}
         onCancelVerification={handleCancelVerification}
+        pendingOtpEmail={pendingOtpEmail}
+        onVerifyOtp={handleVerifyOtp}
+        onResendOtp={handleResendOtp}
+        onCancelOtp={handleCancelVerification}
         onEnterDemoWorkspace={(demoUser) => {
           setUser(demoUser);
           enterApp('overview');
@@ -1081,38 +1181,45 @@ export default function App() {
     const liveChecksUsedCount = firebaseUser
       ? Math.max(liveRuns.length, billingStatus?.usage?.used ?? 0)
       : liveRuns.length;
+    const resolvedSection: AppSection =
+      appSection === 'admin' && !isAdmin ? 'overview' : appSection;
 
     return (
       <>
         <AppShell
-          activeSection={appSection}
+          activeSection={resolvedSection}
           user={{ ...user, planId: effectivePlanId }}
+          isAdmin={isAdmin}
           websites={websites}
-          activeWebsite={activeWebsite}
-          isCloudSignedIn={Boolean(firebaseUser)}
+          activeWebsiteId={activeWebsiteId}
+          isCloudSynced={Boolean(firebaseUser)}
           cloudSyncing={cloudSyncing}
           onSelectSection={(sec) => {
-            setAppSection(sec);
-            window.history.pushState(null, '', `#/app/${sec}`);
+            const safeSec: AppSection = sec === 'admin' && !isAdmin ? 'overview' : sec;
+            setAppSection(safeSec);
+            window.history.pushState(null, '', `#/app/${safeSec}`);
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           onSelectWebsite={handleSelectWebsite}
-          onBackToLanding={returnToMarketing}
+          onPromptSignIn={() => openAuth('login')}
+          onBackToMarketing={returnToMarketing}
           onSignOut={handleSignOut}
-          onOpenAudit={() => handleOpenAudit()}
+          onQuickAddPrompt={() => {
+            setOpenCreatePromptFlag(true);
+            enterApp('prompts');
+          }}
         >
-          {appSection === 'overview' && (
+          {resolvedSection === 'overview' && (
             <OverviewView
               website={activeWebsite}
               extraCompetitors={extraCompetitors}
+              promptCount={prompts.length}
               liveRuns={liveRuns}
-              onOpenVisibility={() => enterApp('visibility')}
-              onOpenCompetitors={() => enterApp('competitors')}
-              onOpenCitations={(srcId) => enterApp('citations', srcId)}
+              onNavigate={(sec) => enterApp(sec)}
             />
           )}
 
-          {appSection === 'visibility' && (
+          {resolvedSection === 'visibility' && (
             <VisibilityView
               website={activeWebsite}
               prompts={prompts}
@@ -1127,21 +1234,17 @@ export default function App() {
             />
           )}
 
-          {appSection === 'prompts' && (
+          {resolvedSection === 'prompts' && (
             <PromptsView
               prompts={prompts}
               maxPrompts={activePlan.maxPrompts}
-              planName={activePlan.name}
-              isFreePlan={effectivePlanId === 'free'}
-              liveChecksUsed={liveChecksUsedCount}
-              liveChecksLimit={activePlan.monthlyAnswers}
+              cadenceLabel={activePlan.cadenceLabel}
               initialOpenCreate={openCreatePromptFlag}
-              onConsumeOpenCreate={() => setOpenCreatePromptFlag(false)}
+              onConsumeInitialCreate={() => setOpenCreatePromptFlag(false)}
               onCreatePrompt={handleCreatePrompt}
               onToggleStatus={handleTogglePromptStatus}
               onDeletePrompt={handleDeletePrompt}
               onInspectVisibility={() => enterApp('visibility')}
-              onOpenBilling={() => enterApp('settings', undefined, 'billing')}
               onRunLivePrompt={async (promptText, promptId) => {
                 await handleRunLiveCheck(
                   promptText,
@@ -1152,28 +1255,25 @@ export default function App() {
             />
           )}
 
-          {appSection === 'competitors' && (
+          {resolvedSection === 'competitors' && (
             <CompetitorsView
-              website={activeWebsite}
+              brandName={activeWebsite.brandName}
               extraCompetitors={extraCompetitors}
               onAddCompetitor={handleAddCompetitor}
-              onOpenCreatePrompt={() => {
-                setOpenCreatePromptFlag(true);
-                enterApp('prompts');
-              }}
-              onOpenVisibility={() => enterApp('visibility')}
+              onNavigate={(sec, srcId) => enterApp(sec, srcId)}
             />
           )}
 
-          {appSection === 'citations' && (
+          {resolvedSection === 'citations' && (
             <SourcesView
-              website={activeWebsite}
-              initialSourceId={selectedSourceId}
-              onOpenVisibility={() => enterApp('visibility')}
+              brandName={activeWebsite.brandName}
+              selectedSourceId={selectedSourceId}
+              onSelectSource={setSelectedSourceId}
+              onOpenReports={() => enterApp('reports')}
             />
           )}
 
-          {appSection === 'reports' && (
+          {resolvedSection === 'reports' && (
             <ReportsView
               website={activeWebsite}
               extraCompetitors={extraCompetitors}
@@ -1183,7 +1283,7 @@ export default function App() {
             />
           )}
 
-          {appSection === 'settings' && (
+          {resolvedSection === 'settings' && (
             <SettingsView
               user={{ ...user, planId: effectivePlanId }}
               websites={websites}
@@ -1206,31 +1306,87 @@ export default function App() {
               onResetDemoWorkspace={handleResetDemo}
             />
           )}
-        </AppShell>
 
-        <FreeAuditModal
-          open={auditModalOpen}
-          onClose={() => setAuditModalOpen(false)}
-          contextNote={auditContextNote}
-          onAuditCompleted={handleAuditCompleted}
-        />
+          {resolvedSection === 'admin' && isAdmin && firebaseUser && (
+            <AdminView
+              currentUserEmail={firebaseUser.email || user.email}
+              currentUserUid={firebaseUser.uid}
+              onRefreshCurrentBilling={refreshBillingStatus}
+            />
+          )}
+        </AppShell>
       </>
     );
   }
 
+  const isSignedIn = Boolean(firebaseUser && firebaseUser.emailVerified);
+
+  if (mode === 'legal') {
+    return (
+      <div id="top" className="min-h-screen flex flex-col bg-[#FBF7F2] text-[#0D1520]">
+        <MarketingHeader
+          isSignedIn={isSignedIn}
+          onEnterApp={() => enterApp('overview')}
+          onOpenAuth={openAuth}
+        />
+
+        <main className="flex-1">
+          <LegalView
+            activeDoc={legalDoc}
+            onSelectDoc={openLegal}
+            onBackHome={returnToMarketing}
+          />
+        </main>
+
+        <SiteFooter
+          isSignedIn={isSignedIn}
+          onNavigateApp={(sec) => enterApp(sec)}
+          onOpenAuth={openAuth}
+          onOpenLegal={openLegal}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div id="top" className="min-h-screen bg-[#FBF7F2] text-[#0D1520]">
-      <HomeView
-        onOpenAudit={handleOpenAudit}
-        onNavigateAuth={openAuth}
-        onEnterDemoWorkspace={() => enterApp('overview')}
+    <div id="top" className="min-h-screen flex flex-col bg-[#FBF7F2] text-[#0D1520]">
+      <MarketingHeader
+        isSignedIn={isSignedIn}
+        onEnterApp={() => enterApp('overview')}
+        onOpenAuth={openAuth}
       />
 
-      <FreeAuditModal
-        open={auditModalOpen}
-        onClose={() => setAuditModalOpen(false)}
-        contextNote={auditContextNote}
-        onAuditCompleted={handleAuditCompleted}
+      <main className="flex-1">
+        <HomeView
+          brandName={activeWebsite.brandName}
+          onStartAudit={() => {
+            if (isSignedIn) {
+              enterApp('overview');
+              return;
+            }
+            openAuth('login');
+          }}
+          onOpenAuth={openAuth}
+          onNavigate={(sec, srcId) => enterApp(sec, srcId)}
+          onSelectPlan={(planId) => {
+            if (isSignedIn) {
+              if (planId === 'free') {
+                enterApp('overview');
+              } else {
+                enterApp('settings', undefined, 'billing');
+              }
+              return;
+            }
+            openAuth('signup');
+          }}
+        />
+      </main>
+
+      <SiteFooter
+        isSignedIn={isSignedIn}
+        onNavigateApp={(sec) => enterApp(sec)}
+        onOpenAuth={openAuth}
+        onOpenLegal={openLegal}
       />
     </div>
   );

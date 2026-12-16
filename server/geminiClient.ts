@@ -11,7 +11,7 @@ export function getGeminiClient(explicitApiKey?: string): GoogleGenAI {
   const apiKey = (explicitApiKey ?? envKey)?.trim();
   if (!apiKey) {
     const err = new Error(
-      'GEMINI_API_KEY is not configured on the server. Add your key in Settings > Secrets or Cloudflare Worker secrets.'
+      'GEMINI_API_KEY is not configured on the server.'
     ) as Error & { statusCode?: number; code?: string };
     err.statusCode = 503;
     err.code = 'MISSING_API_KEY';
@@ -51,7 +51,7 @@ export function classifyGeminiError(error: unknown): {
         status: 503,
         code: 'MISSING_API_KEY',
         message:
-          'Live AI monitoring requires GEMINI_API_KEY on the server. Check Settings > Secrets.',
+          'Live AI search checks are not configured on this server right now.',
       };
     }
 
@@ -68,7 +68,7 @@ export function classifyGeminiError(error: unknown): {
         status: 502,
         code: 'API_KEY_INVALID',
         message:
-          'The configured Gemini API key was rejected. Please verify your key in Settings > Secrets.',
+          'The configured AI search credentials were rejected. Please try again later.',
       };
     }
 
@@ -77,7 +77,7 @@ export function classifyGeminiError(error: unknown): {
         status: 429,
         code: 'RATE_LIMITED',
         message:
-          'Gemini API rate limit reached. Wait a moment and try again, or upgrade your API quota in Settings > Secrets.',
+          'Live AI search capacity is temporarily busy. Wait a moment and try again, or explore the interactive demo workspace.',
       };
     }
 

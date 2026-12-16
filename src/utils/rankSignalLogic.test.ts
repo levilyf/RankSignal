@@ -9,6 +9,7 @@ import {
   getCompetitorViewData,
   isValidAuditDomain,
   normalizeAuditDomain,
+  parseRouteFromHash,
   validateAuditForm,
 } from './rankSignalLogic';
 
@@ -106,3 +107,44 @@ test('validateAuditForm rejects malformed input and accepts valid audit requests
   assert.equal(good.valid, true);
   assert.deepEqual(good.errors, {});
 });
+
+test('parseRouteFromHash resolves legal, auth, app, and marketing anchor routes accurately', () => {
+  assert.deepEqual(parseRouteFromHash('#/terms'), {
+    mode: 'legal',
+    authRoute: 'login',
+    legalDoc: 'terms',
+    section: 'overview',
+  });
+  assert.deepEqual(parseRouteFromHash('#/privacy'), {
+    mode: 'legal',
+    authRoute: 'login',
+    legalDoc: 'privacy',
+    section: 'overview',
+  });
+  assert.deepEqual(parseRouteFromHash('#/refund'), {
+    mode: 'legal',
+    authRoute: 'login',
+    legalDoc: 'refund',
+    section: 'overview',
+  });
+  assert.deepEqual(parseRouteFromHash('#/login'), {
+    mode: 'auth',
+    authRoute: 'login',
+    legalDoc: 'terms',
+    section: 'overview',
+  });
+  assert.deepEqual(parseRouteFromHash('#/app/reports'), {
+    mode: 'app',
+    authRoute: 'login',
+    legalDoc: 'terms',
+    section: 'reports',
+  });
+  assert.deepEqual(parseRouteFromHash('#pricing'), {
+    mode: 'marketing',
+    authRoute: 'login',
+    legalDoc: 'terms',
+    section: 'overview',
+    anchorId: 'pricing',
+  });
+});
+

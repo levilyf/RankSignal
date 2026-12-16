@@ -22,14 +22,15 @@ interface HomeViewProps {
   brandName: string;
   onNavigate: (section: AppSection, sourceId?: string) => void;
   onOpenAuth: (route: AuthRoute) => void;
-  onOpenAudit: (planName?: string) => void;
+  onStartAudit: () => void;
+  onSelectPlan?: (planId: 'free' | 'starter' | 'growth' | 'agency') => void;
 }
 
 const TRUSTED_BRANDS = [
-  { id: 'google' as const, name: 'Google', showMark: false },
+  { id: 'google' as const, name: 'Google', showMark: true },
   { id: 'microsoft' as const, name: 'Microsoft', showMark: true },
   { id: 'adobe' as const, name: 'Adobe', showMark: true },
-  { id: 'hubspot' as const, name: 'HubSpot', showMark: false },
+  { id: 'hubspot' as const, name: 'HubSpot', showMark: true },
   { id: 'notion' as const, name: 'Notion', showMark: true },
 ];
 
@@ -37,7 +38,8 @@ export function HomeView({
   brandName,
   onNavigate,
   onOpenAuth,
-  onOpenAudit,
+  onStartAudit,
+  onSelectPlan,
 }: HomeViewProps) {
   const [billing, setBilling] = useState<'monthly' | 'annual'>('annual');
   const [openFaqId, setOpenFaqId] = useState<string>(FAQ_ITEMS[0].id);
@@ -57,7 +59,7 @@ export function HomeView({
           <div className="mt-8 flex flex-wrap items-center gap-4">
             <button
               type="button"
-              onClick={() => onOpenAudit()}
+              onClick={onStartAudit}
               className="group inline-flex items-center gap-2 px-6 py-3.5 text-base font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] rounded-xl transition-all duration-150 whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FF5A0A]"
             >
               <span>Start free audit</span>
@@ -132,7 +134,7 @@ export function HomeView({
             {TRUSTED_BRANDS.map((brand) => (
               <div
                 key={brand.id}
-                className="flex items-center gap-2 pl-6 first:pl-0 border-l first:border-l-0 border-[#E5DBD0] text-[#0D1520]"
+                className="flex items-center gap-2 md:pl-6 md:first:pl-0 md:border-l md:first:border-l-0 border-[#E5DBD0] text-[#0D1520]"
               >
                 {brand.showMark && (
                   <BrandIcon markId={brand.id} className="w-4 h-4 shrink-0" />
@@ -282,7 +284,7 @@ export function HomeView({
               Simple pricing as you grow
             </h2>
             <p className="mt-2 text-base text-[#4B5563]">
-              Start with a free brand audit and upgrade when your team is ready for daily tracking.
+              Start with a free brand audit and upgrade when your team is ready for scheduled tracking.
             </p>
           </div>
 
@@ -341,11 +343,6 @@ export function HomeView({
                         Most popular
                       </span>
                     )}
-                    {isFree && (
-                      <span className="text-xs font-semibold text-[#4B5563] bg-[#F2EAE1] px-2.5 py-0.5 rounded-full whitespace-nowrap">
-                        Capped
-                      </span>
-                    )}
                   </div>
                   <p className="mt-1 text-xs text-[#5A6270] min-h-[2rem]">{plan.audience}</p>
 
@@ -370,7 +367,7 @@ export function HomeView({
                     </p>
                   </div>
 
-                  <p className="mt-4 text-xs sm:text-sm text-[#4B5563] leading-relaxed">
+                  <p className="mt-4 text-xs sm:text-sm text-[#4B5563] leading-relaxed xl:min-h-[4rem]">
                     {plan.description}
                   </p>
 
@@ -378,10 +375,10 @@ export function HomeView({
                     {plan.limits.map((lim) => (
                       <div
                         key={lim.label}
-                        className="py-2.5 flex items-baseline justify-between gap-3"
+                        className="py-2.5 flex items-baseline justify-between gap-2"
                       >
-                        <dt className="text-[#5A6270]">{lim.label}</dt>
-                        <dd className="font-semibold text-[#0D1520] text-right tabular-nums">
+                        <dt className="text-[#5A6270] shrink-0">{lim.label}</dt>
+                        <dd className="font-semibold text-[#0D1520] text-right tabular-nums whitespace-nowrap">
                           {lim.value}
                         </dd>
                       </div>
@@ -391,7 +388,7 @@ export function HomeView({
 
                 <button
                   type="button"
-                  onClick={() => onOpenAuth('signup')}
+                  onClick={() => (onSelectPlan ? onSelectPlan(plan.id) : onOpenAuth('signup'))}
                   className={`group mt-7 w-full inline-flex items-center justify-center gap-1.5 px-4 py-3 text-sm font-semibold rounded-xl transition-all duration-150 active:scale-[0.98] cursor-pointer ${
                     plan.featured
                       ? 'bg-[#FF5A0A] hover:bg-[#E84E04] text-white'
@@ -410,7 +407,7 @@ export function HomeView({
         </div>
 
         <p className="mt-6 text-xs text-[#5A6270]">
-          Free accounts include 15 manual NVIDIA NIM checks per month (Nemotron, MiniMax & DeepSeek R1) with no background runs. Paid plans unlock web-grounded Gemini Search and scheduled multi-engine tracking with predictable monthly allowances.
+          Free accounts include 15 manual AI checks per month (Nemotron, MiniMax & DeepSeek R1) with no background runs. Paid plans unlock web-grounded Gemini Search and scheduled multi-engine tracking with predictable monthly allowances.
         </p>
       </section>
 
@@ -429,7 +426,7 @@ export function HomeView({
             </p>
             <button
               type="button"
-              onClick={() => onOpenAudit('Questions before starting')}
+              onClick={onStartAudit}
               className="mt-5 inline-flex items-center gap-1.5 text-sm font-semibold text-[#FF5A0A] hover:text-[#D94A08] cursor-pointer"
             >
               <span>Request a tailored brand audit</span>

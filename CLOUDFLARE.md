@@ -36,6 +36,12 @@ Copy `.dev.vars.example` to `.dev.vars`, add your `GEMINI_API_KEY`, then run:
 npm run cf:dev
 ```
 
+## Enable Daily Midnight Cron Monitoring & Persistent KV
+
+RankSignal’s `wrangler.jsonc` includes `"triggers": { "crons": ["5,35 * * * *"] }`, which triggers `worker.ts`'s `scheduled()` handler at `:05` and `:35` past every hour so each paid workspace automatically executes its daily run at **12:00 AM in its chosen timezone** (including half-hour zones such as `Asia/Kolkata`).
+
+To persist billing entitlements, monthly quotas, and daily workspace schedule locks across Worker isolates, bind a Cloudflare KV namespace named `BILLING_KV` in `wrangler.jsonc` or the Cloudflare Dashboard (**Workers & Pages → Settings → Bindings**).
+
 ## Enable Google Sign-In on Your Cloudflare Domain
 
 After deploying, open **Firebase Console → Authentication → Settings → Authorized domains** and add your Cloudflare domain (for example, `ranksignal.<your-subdomain>.workers.dev` or your custom domain) so Google Sign-In popups work on production.

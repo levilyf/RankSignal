@@ -50,6 +50,13 @@ async function createApp() {
           NVIDIA_MINIMAX_MODEL: process.env.NVIDIA_MINIMAX_MODEL,
           NVIDIA_DEEPSEEK_MODEL: process.env.NVIDIA_DEEPSEEK_MODEL,
         },
+        adminEmails: process.env.ADMIN_EMAILS,
+        emailConfig: {
+          resendApiKey: process.env.RESEND_API_KEY,
+          resendFromEmail: process.env.RESEND_FROM_EMAIL,
+          resendReplyTo: process.env.RESEND_REPLY_TO,
+          appUrl: process.env.APP_URL,
+        },
         clientIp: req.ip || 'unknown',
         runtime: 'node-express',
       });

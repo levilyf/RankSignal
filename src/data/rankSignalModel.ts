@@ -5,9 +5,12 @@ export type AppSection =
   | 'competitors'
   | 'citations'
   | 'reports'
-  | 'settings';
+  | 'settings'
+  | 'admin';
 
 export type AuthRoute = 'login' | 'signup' | 'forgot-password' | 'onboarding';
+
+export type LegalDocId = 'terms' | 'privacy' | 'refund';
 
 // Legacy alias kept for clean compatibility
 export type PageTab = 'home' | 'dashboard' | 'competitors' | 'sources' | AppSection;
@@ -251,9 +254,9 @@ export const ENGINE_OPTIONS: { id: EngineFilter; label: string }[] = [
   { id: 'perplexity', label: 'Perplexity' },
   { id: 'claude', label: 'Claude' },
   { id: 'gemini', label: 'Gemini' },
-  { id: 'nemotron', label: 'Nemotron (NIM)' },
-  { id: 'minimax', label: 'MiniMax (NIM)' },
-  { id: 'deepseek', label: 'DeepSeek (NIM)' },
+  { id: 'nemotron', label: 'Nemotron' },
+  { id: 'minimax', label: 'MiniMax' },
+  { id: 'deepseek', label: 'DeepSeek R1' },
 ];
 
 export const LIVE_ENGINE_OPTIONS: {
@@ -261,10 +264,10 @@ export const LIVE_ENGINE_OPTIONS: {
   label: string;
   providerLabel: string;
 }[] = [
-  { id: 'gemini', label: 'Gemini (Web)', providerLabel: 'Google Search Grounding' },
-  { id: 'nemotron', label: 'NVIDIA Nemotron', providerLabel: 'NVIDIA NIM' },
-  { id: 'minimax', label: 'MiniMax', providerLabel: 'NVIDIA NIM' },
-  { id: 'deepseek', label: 'DeepSeek R1', providerLabel: 'NVIDIA NIM' },
+  { id: 'gemini', label: 'Gemini (Web)', providerLabel: 'Web-Grounded Search' },
+  { id: 'nemotron', label: 'Nemotron', providerLabel: 'Standard AI Engine' },
+  { id: 'minimax', label: 'MiniMax', providerLabel: 'Standard AI Engine' },
+  { id: 'deepseek', label: 'DeepSeek R1', providerLabel: 'Reasoning AI Engine' },
 ];
 
 export const MAIN_VISIBILITY_SERIES: Record<TimeRange, SparkPoint[]> = {
@@ -1190,16 +1193,16 @@ export const PRICING_PLANS: PricingPlan[] = [
     monthlyAnswers: 15,
     maxWebsites: 1,
     maxPrompts: 5,
-    cadenceLabel: 'Manual NIM checks only',
+    cadenceLabel: 'Manual checks only',
     description:
-      'Run manual visibility checks on NVIDIA NIM (Nemotron, MiniMax & DeepSeek R1) with strict monthly caps—zero automated runs.',
+      'Run manual visibility checks across Nemotron, MiniMax & DeepSeek R1 with monthly caps.',
     ctaLabel: 'Start free',
     limits: [
-      { label: 'Tracked websites', value: '1 website' },
-      { label: 'Tracked prompts', value: '5 prompts · manual' },
-      { label: 'Live AI checks', value: '15 / month (NIM)' },
-      { label: 'AI engines', value: 'Nemotron, MiniMax, DeepSeek' },
-      { label: 'History & exports', value: '14 days · no exports' },
+      { label: 'Websites', value: '1 website' },
+      { label: 'Tracked prompts', value: '5 · manual' },
+      { label: 'Live AI checks', value: '15 / month' },
+      { label: 'AI engines', value: '3 core engines' },
+      { label: 'History', value: '14 days' },
     ],
   },
   {
@@ -1209,17 +1212,17 @@ export const PRICING_PLANS: PricingPlan[] = [
     monthlyPrice: 59,
     monthlyAnswers: 450,
     maxWebsites: 1,
-    maxPrompts: 25,
-    cadenceLabel: 'Weekly monitoring',
+    maxPrompts: 15,
+    cadenceLabel: 'Daily monitoring',
     description:
-      'Track your core commercial prompts every week across web-grounded Gemini, NVIDIA NIM, and major AI search engines.',
+      'Track your core commercial prompts every day across web-grounded Gemini and major engines.',
     ctaLabel: 'Start with Starter',
     limits: [
-      { label: 'Tracked websites', value: '1 website' },
-      { label: 'Tracked prompts', value: '25 prompts · weekly' },
-      { label: 'AI answers analyzed', value: '~450 / month' },
-      { label: 'AI engines', value: 'Gemini Web + NIM + All major' },
-      { label: 'Historical data', value: '6 months' },
+      { label: 'Websites', value: '1 website' },
+      { label: 'Tracked prompts', value: '15 · daily' },
+      { label: 'AI answers', value: '450 / month' },
+      { label: 'AI engines', value: 'Gemini Web + All' },
+      { label: 'History', value: '6 months' },
     ],
   },
   {
@@ -1230,17 +1233,17 @@ export const PRICING_PLANS: PricingPlan[] = [
     monthlyAnswers: 3600,
     maxWebsites: 3,
     maxPrompts: 100,
-    cadenceLabel: '2× / week monitoring',
+    cadenceLabel: 'Daily monitoring',
     featured: true,
     description:
-      'Multi-site visibility tracking, full competitor share-of-voice comparisons, citation analytics, and 24-month historical trends.',
+      'Multi-site daily visibility tracking, competitor share-of-voice benchmarks, and citation analytics.',
     ctaLabel: 'Start with Growth',
     limits: [
-      { label: 'Tracked websites', value: '3 websites' },
-      { label: 'Tracked prompts', value: '100 prompts · 2× / week' },
-      { label: 'AI answers analyzed', value: '3,600 / month' },
-      { label: 'Competitor tracking', value: 'Up to 15 brands' },
-      { label: 'Historical analytics', value: '24 months + CSV exports' },
+      { label: 'Websites', value: '3 websites' },
+      { label: 'Tracked prompts', value: '100 · daily' },
+      { label: 'AI answers', value: '3,600 / month' },
+      { label: 'Competitors', value: 'Up to 15 brands' },
+      { label: 'Analytics', value: '24 mo + CSV' },
     ],
   },
   {
@@ -1251,16 +1254,16 @@ export const PRICING_PLANS: PricingPlan[] = [
     monthlyAnswers: 10800,
     maxWebsites: 10,
     maxPrompts: 300,
-    cadenceLabel: '2× / week monitoring',
+    cadenceLabel: 'Daily monitoring',
     description:
-      'Manage client portfolios at scale with dedicated client workspaces, automated executive summaries, and white-label exports.',
+      'Manage client portfolios daily at scale with dedicated workspaces and white-label executive reports.',
     ctaLabel: 'Start with Agency',
     limits: [
-      { label: 'Tracked websites', value: '10 websites' },
-      { label: 'Tracked prompts', value: '300 prompts · 2× / week' },
-      { label: 'AI answers analyzed', value: '10,800 / month' },
-      { label: 'Client reporting', value: 'Scheduled client summaries' },
-      { label: 'Exports', value: 'White-label PDF & CSV' },
+      { label: 'Websites', value: '10 websites' },
+      { label: 'Tracked prompts', value: '300 · daily' },
+      { label: 'AI answers', value: '10,800 / month' },
+      { label: 'Reporting', value: 'Client summaries' },
+      { label: 'Exports', value: 'White-label CSV/PDF' },
     ],
   },
 ];
@@ -1270,19 +1273,19 @@ export const FAQ_ITEMS: FaqItem[] = [
     id: 'faq-1',
     question: 'How does AI search visibility monitoring work?',
     answer:
-      'RankSignal runs unpersonalized commercial prompts across ChatGPT, Perplexity, Claude, and Gemini on a recurring schedule, then parses each answer to measure brand mention rate, ranking position, competitor share of voice, and the exact third-party URLs cited as sources.',
+      'RankSignal runs unpersonalized commercial prompts daily at 12:00 AM in your workspace timezone across ChatGPT, Perplexity, Claude, and Gemini, then parses each answer to measure brand mention rate, ranking position, competitor share of voice, and the exact third-party URLs cited as sources.',
   },
   {
     id: 'faq-2',
-    question: 'Why are plans priced around prompt cadence and monthly AI answers?',
+    question: 'Why are plans priced around daily cadence and monthly AI answers?',
     answer:
-      'Each tracked prompt triggers live web-grounded search calls across four AI engines plus citation extraction and historical indexing. Structuring plans around weekly or twice-weekly cadences keeps pricing predictable with zero surprise API overage fees.',
+      'Each tracked prompt triggers live web-grounded search calls plus citation extraction and historical indexing. Structuring plans around daily monitoring cadences and monthly AI answer allowances keeps pricing predictable with zero surprise API overage fees.',
   },
   {
     id: 'faq-3',
-    question: 'Is the interactive dashboard showing live AI provider data right now?',
+    question: 'Does RankSignal support both live AI checks and an interactive demo?',
     answer:
-      'No—this workspace uses clearly labeled demonstration data so you can explore every monitoring workflow, competitor chart, citation drill-down, and report export immediately without connecting external API credentials.',
+      'Yes. You can explore the interactive Live Demo immediately with sample data, or run real-time AI brand audits and live visibility checks on Free and paid plans with web-grounded citations.',
   },
   {
     id: 'faq-4',

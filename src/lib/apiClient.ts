@@ -1,7 +1,7 @@
 import { EngineFilter, LiveAiEngineId, PricingPlan, TimeRange } from '../data/rankSignalModel';
 import { auth } from './firebase';
 
-export type BillingProviderId = 'dodo' | 'lemon_squeezy';
+export type BillingProviderId = 'lemon_squeezy';
 
 export interface BackendHealthStatus {
   ok: boolean;
@@ -9,8 +9,12 @@ export interface BackendHealthStatus {
   geminiConfigured: boolean;
   nvidiaConfigured?: boolean;
   billingProviders?: {
-    dodo: { configured: boolean; mode: 'test' | 'live' };
     lemon_squeezy: { configured: boolean };
+  };
+  emailProvider?: {
+    provider: 'resend';
+    configured: boolean;
+    fromEmail?: string;
   };
   model: string;
   grounding: string;
@@ -91,6 +95,7 @@ export interface ExecutiveBriefResponse {
 
 export interface BillingStatusResponse {
   ok: true;
+  isAdmin?: boolean;
   entitlement: {
     uid: string;
     email?: string;
@@ -108,9 +113,91 @@ export interface BillingStatusResponse {
     remaining: number;
   };
   providers: {
-    dodo: { configured: boolean; mode: 'test' | 'live' };
     lemon_squeezy: { configured: boolean };
   };
+}
+
+export interface AdminAccountRow {
+  uid: string;
+  email?: string;
+  planId: PricingPlan['id'];
+  billingCycle: 'monthly' | 'annual';
+  provider?: BillingProviderId;
+  status: 'free' | 'active' | 'on_hold' | 'cancelled' | 'expired';
+  customerId?: string;
+  subscriptionId?: string;
+  usageUsed: number;
+  usageLimit: number;
+  updatedAt: string;
+}
+
+export interface AdminOverviewResponse {
+  ok: true;
+  adminEmail: string;
+  runtime: 'cloudflare-workers' | 'node-express';
+  billingProviders: {
+    lemon_squeezy: { configured: boolean };
+  };
+  emailProvider?: {
+    provider: 'resend';
+    configured: boolean;
+    fromEmail?: string;
+  };
+  engines: {
+    id: string;
+    label: string;
+    configured: boolean;
+    webGrounded: boolean;
+  }[];
+  summary: {
+    totalAccounts: number;
+    paidAccounts: number;
+    freeAccounts: number;
+    starterAccounts: number;
+    growthAccounts: number;
+    agencyAccounts: number;
+    estimatedMrrUsd: number;
+    totalMonthlyChecksUsed: number;
+  };
+  accounts: AdminAccountRow[];
+}
+
+export interface NotificationPreferences {
+  uid: string;
+  weeklyDigest: boolean;
+  displacementAlerts: boolean;
+  newCitations: boolean;
+  productUpdates: boolean;
+  timezone?: string;
+  updatedAt: string;
+}
+
+export interface MonitoringTimezoneOption {
+  id: string;
+  label: string;
+  offsetHint: string;
+}
+
+export interface DailyScheduleStatusResponse {
+  ok: true;
+  automatedEnabled: boolean;
+  planId: PricingPlan['id'];
+  cadence: 'daily' | 'manual';
+  runTimeLabel: string;
+  timezone: string;
+  cronExpression: string;
+  nextRunAt: string | null;
+  activePromptCount: number;
+  latestSummary: {
+    localDate: string;
+    timezone: string;
+    ranAt: string;
+    checksExecuted: number;
+    mentionsFound: number;
+    digestSent: boolean;
+    skippedReason?: string;
+  } | null;
+  timezoneOptions: MonitoringTimezoneOption[];
 }
 
 export interface BillingCheckoutResponse {
@@ -195,6 +282,210 @@ export async function openBillingPortal(): Promise<BillingPortalResponse> {
     body: JSON.stringify({}),
   });
   return parseJsonOrThrow<BillingPortalResponse>(res);
+}
+
+export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/overview', { headers });
+  return parseJsonOrThrow<AdminOverviewResponse>(res);
+}
+
+export async function updateAdminEntitlement(payload: {
+  uid: string;
+  email?: string;
+  planId: PricingPlan['id'];
+  billingCycle: 'monthly' | 'annual';
+  status?: 'free' | 'active' | 'on_hold' | 'cancelled' | 'expired';
+}): Promise<{ ok: true; entitlement: AdminAccountRow; usageLimit: number }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/entitlement', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{ ok: true; entitlement: AdminAccountRow; usageLimit: number }>(res);
+}
+
+export async function resetAdminUsageQuota(
+  uid: string
+): Promise<{ ok: true; uid: string; used: number }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/usage/reset', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ uid }),
+  });
+  return parseJsonOrThrow<{ ok: true; uid: string; used: number }>(res);
+}
+
+export async function sendLoginOtp(): Promise<{
+  ok: true;
+  required: boolean;
+  sent: boolean;
+  configured: boolean;
+  expiresInSeconds?: number;
+  maskedEmail?: string;
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/otp/send', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function verifyLoginOtp(code: string): Promise<{ ok: true; verified: boolean }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/auth/otp/verify', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ code }),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function sendWelcomeEmail(payload?: {
+  name?: string;
+  workspaceName?: string;
+}): Promise<{ ok: true; sent: boolean; alreadySent?: boolean; configured: boolean }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/emails/welcome', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload ?? {}),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function fetchNotificationPreferences(): Promise<{
+  ok: true;
+  configured: boolean;
+  preferences: NotificationPreferences;
+  timezoneOptions?: MonitoringTimezoneOption[];
+}> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/emails/preferences', { headers });
+  return parseJsonOrThrow(res);
+}
+
+export async function saveNotificationPreferences(
+  patch: Partial<
+    Pick<
+      NotificationPreferences,
+      'weeklyDigest' | 'displacementAlerts' | 'newCitations' | 'productUpdates' | 'timezone'
+    >
+  > & { dailyDigest?: boolean }
+): Promise<{
+  ok: true;
+  configured: boolean;
+  preferences: NotificationPreferences;
+  timezoneOptions?: MonitoringTimezoneOption[];
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/emails/preferences', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(patch),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function fetchScheduleStatus(): Promise<DailyScheduleStatusResponse> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/schedule/status', { headers });
+  return parseJsonOrThrow(res);
+}
+
+export async function syncWorkspaceSchedule(payload: {
+  brandName: string;
+  domain: string;
+  competitors: string[];
+  activePrompts: { id: string; prompt: string; preferredEngine?: string }[];
+  timezone?: string;
+}): Promise<{
+  ok: true;
+  schedule: {
+    brandName: string;
+    domain: string;
+    timezone: string;
+    activePromptCount: number;
+    nextRunAt: string;
+  };
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/schedule/workspace', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function sendVisibilityDigestEmail(payload: {
+  brandName: string;
+  domain: string;
+  visibilityScore: number;
+  mentionRate: number;
+  shareOfVoice: number;
+  topCompetitor?: string;
+}): Promise<{ ok: true; sent: boolean; messageId: string; recipient: string }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/emails/digest', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function sendAdminUpdateEmail(payload: {
+  toEmail: string;
+  subject: string;
+  message: string;
+}): Promise<{ ok: true; sent: boolean; messageId: string; toEmail: string }> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/emails/send-update', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export interface EmailTemplatePreview {
+  id: 'otp' | 'welcome' | 'plan_activated' | 'visibility_digest' | 'product_update';
+  label: string;
+  subject: string;
+  html: string;
+  text: string;
+}
+
+export async function fetchAdminEmailPreviews(): Promise<{
+  ok: true;
+  configured: boolean;
+  fromEmail: string;
+  recipientEmail: string;
+  templates: EmailTemplatePreview[];
+}> {
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/admin/emails/previews', { headers });
+  return parseJsonOrThrow(res);
+}
+
+export async function sendAllSampleEmails(toEmail?: string): Promise<{
+  ok: true;
+  sentCount: number;
+  toEmail: string;
+  fromEmail: string;
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await fetch('/api/admin/emails/send-test-all', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(toEmail ? { toEmail } : {}),
+  });
+  return parseJsonOrThrow(res);
 }
 
 export async function runLiveVisibilityCheck(payload: {

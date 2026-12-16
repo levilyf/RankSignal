@@ -638,7 +638,7 @@ export async function deleteTeamMemberInCloud(
   if (!isValidFirestoreId(memberId)) return;
   const path = `users/${uid}/teamMembers/${memberId}`;
   try {
-    await deleteDoc(db, 'users', uid, 'teamMembers', memberId);
+    await deleteDoc(doc(db, 'users', uid, 'teamMembers', memberId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -690,5 +690,144 @@ export async function createMonitoringRunInCloud(
     await setDoc(doc(db, 'users', uid, 'monitoringRuns', safeId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export interface AdminWorkspaceRecord {
+  uid: string;
+  name: string;
+  email: string;
+  workspaceName: string;
+  planId: WorkspaceUser['planId'];
+  billingCycle: WorkspaceUser['billingCycle'];
+  activeWebsiteId: string;
+}
+
+export interface AdminGrantRecord {
+  uid: string;
+  email: string;
+  grantedBy: string;
+  note: string;
+}
+
+export async function checkCurrentUserFirestoreAdminGrant(uid: string): Promise<boolean> {
+  if (!isValidFirestoreId(uid)) return false;
+  try {
+    const snap = await getDoc(doc(db, 'admins', uid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+export async function loadAdminCloudDirectory(): Promise<{
+  workspaces: AdminWorkspaceRecord[];
+  admins: AdminGrantRecord[];
+}> {
+  const [usersSnap, adminsSnap] = await Promise.all([
+    getDocs(query(collection(db, 'users'), limit(50))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'users')
+    ),
+    getDocs(query(collection(db, 'admins'), limit(50))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'admins')
+    ),
+  ]);
+
+  const workspaces: AdminWorkspaceRecord[] = usersSnap.docs.map((snap) => {
+    const d = snap.data();
+    const planId = ALLOWED_PLANS.includes(d.planId) ? d.planId : 'free';
+    const billingCycle = ALLOWED_BILLING.includes(d.billingCycle) ? d.billingCycle : 'monthly';
+    return {
+      uid: snap.id,
+      name: sanitizeString(String(d.name ?? 'User'), 100, 'User'),
+      email: String(d.email ?? ''),
+      workspaceName: sanitizeString(String(d.workspaceName ?? 'Workspace'), 100, 'Workspace'),
+      planId,
+      billingCycle,
+      activeWebsiteId: String(d.activeWebsiteId ?? ''),
+    };
+  });
+
+  const admins: AdminGrantRecord[] = adminsSnap.docs.map((snap) => {
+    const d = snap.data();
+    return {
+      uid: snap.id,
+      email: String(d.email ?? ''),
+      grantedBy: String(d.grantedBy ?? ''),
+      note: sanitizeString(String(d.note ?? ''), 120, ''),
+    };
+  });
+
+  return { workspaces, admins };
+}
+
+export async function grantAdminRoleInCloud(params: {
+  targetUid: string;
+  targetEmail: string;
+  grantedByEmail: string;
+  note?: string;
+}): Promise<void> {
+  const cleanUid = params.targetUid.trim();
+  const cleanEmail = params.targetEmail.trim().toLowerCase();
+  const cleanGrantedBy = params.grantedByEmail.trim().toLowerCase();
+  if (!isValidFirestoreId(cleanUid)) {
+    throw new Error('Enter a valid Firebase user UID (letters, numbers, underscores, or hyphens).');
+  }
+  if (!isValidEmailAddress(cleanEmail)) {
+    throw new Error('Enter a valid admin email address.');
+  }
+  if (!isValidEmailAddress(cleanGrantedBy)) {
+    throw new Error('Admin caller email is missing.');
+  }
+
+  const cleanNote = params.note?.trim().slice(0, 120);
+  const payload: Record<string, unknown> = {
+    uid: cleanUid,
+    email: cleanEmail,
+    grantedBy: cleanGrantedBy,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanNote) {
+    payload.note = cleanNote;
+  }
+
+  const path = `admins/${cleanUid}`;
+  try {
+    await setDoc(doc(db, 'admins', cleanUid), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function revokeAdminRoleInCloud(targetUid: string): Promise<void> {
+  if (!isValidFirestoreId(targetUid)) return;
+  const path = `admins/${targetUid}`;
+  try {
+    await deleteDoc(doc(db, 'admins', targetUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function updateUserPlanInFirestoreAdmin(params: {
+  targetUid: string;
+  planId: WorkspaceUser['planId'];
+  billingCycle: WorkspaceUser['billingCycle'];
+}): Promise<void> {
+  if (!isValidFirestoreId(params.targetUid)) return;
+  const targetRef = doc(db, 'users', params.targetUid);
+  try {
+    const snap = await getDoc(targetRef);
+    if (!snap.exists()) return;
+    await updateDoc(targetRef, {
+      planId: ALLOWED_PLANS.includes(params.planId) ? params.planId : 'free',
+      billingCycle: ALLOWED_BILLING.includes(params.billingCycle)
+        ? params.billingCycle
+        : 'monthly',
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal if target user has not created a Firestore doc yet
   }
 }

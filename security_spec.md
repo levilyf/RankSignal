@@ -4,11 +4,12 @@
 
 1. **Root Default-Deny:** Every undefined path in Firestore is denied for all reads and writes.
 2. **Verified Identity Gate:** Every read and write requires an authenticated user with `request.auth.token.email_verified == true`.
-3. **Strict PII Isolation:** User workspace documents (`/users/{userId}`) and team member entries (`/users/{userId}/teamMembers/{memberId}`) contain email addresses and are strictly restricted to `request.auth.uid == userId`. No blanket `list` is allowed on `/users`.
-4. **Master Gate Relational Sync:** Every subcollection document (`websites`, `prompts`, `competitors`, `teamMembers`) under `/users/{userId}` requires that the parent `/users/{userId}` document exists and that `ownerId == userId == request.auth.uid`.
+3. **Strict PII Isolation & Verified Admin Access:** User workspace documents (`/users/{userId}`) and team member entries (`/users/{userId}/teamMembers/{memberId}`) contain email addresses and are strictly restricted to `request.auth.uid == userId` or `isAdmin()` (which requires `email_verified == true` AND either bootstrapped founder email `rudrathod.69@gmail.com` or an existing `/admins/{request.auth.uid}` document).
+4. **Master Gate Relational Sync:** Every subcollection document (`websites`, `prompts`, `competitors`, `teamMembers`, `monitoringRuns`) under `/users/{userId}` requires that the parent `/users/{userId}` document exists and that `ownerId == userId == request.auth.uid`.
 5. **Anti-Update-Gap & Immutable Identity:** `uid`, `ownerId`, and `createdAt` are immutable after document creation. Every `update` validates the entire incoming document via `isValid[Entity](incoming())` AND restricts mutated fields via `affectedKeys().hasOnly(...)`.
 6. **Temporal Integrity:** `createdAt == request.time` on `create`; `updatedAt == request.time` on both `create` and `update`.
-7. **ID Poisoning & Resource Exhaustion Guard:** All single-document path IDs are validated with `isValidId(id)` (`^[a-zA-Z0-9_\-]+$`, max 128 chars). Every string has explicit min/max `.size()` bounds; arrays (`engines`) are strictly allowlisted and bounded to `1..4`.
+7. **ID Poisoning & Resource Exhaustion Guard:** All single-document path IDs are validated with `isValidId(id)` (`^[a-zA-Z0-9_\-]+$`, max 128 chars). Every string has explicit min/max `.size()` bounds; arrays (`engines`) are strictly allowlisted and bounded to `1..7`.
+8. **Admin Privilege Isolation:** Non-admin users cannot self-assign into `/admins/{adminUid}` or modify `planId` on `/users/{userId}`. Only verified `isAdmin()` users can create or revoke `/admins/{adminUid}` grants.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
 

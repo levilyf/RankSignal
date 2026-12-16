@@ -4,11 +4,13 @@ import {
   Bell,
   Building2,
   CheckCircle2,
+  Clock,
   CreditCard,
   ExternalLink,
   Globe,
   Loader2,
   Plus,
+  Send,
   ShieldCheck,
   Trash2,
   User,
@@ -21,7 +23,15 @@ import {
   TrackedWebsite,
   WorkspaceUser,
 } from '../data/rankSignalModel';
-import type { BillingProviderId, BillingStatusResponse } from '../lib/apiClient';
+import {
+  type BillingProviderId,
+  type BillingStatusResponse,
+  type DailyScheduleStatusResponse,
+  fetchNotificationPreferences,
+  fetchScheduleStatus,
+  saveNotificationPreferences,
+  sendVisibilityDigestEmail,
+} from '../lib/apiClient';
 import {
   calculatePlanPrice,
   isValidAuditDomain,
@@ -93,7 +103,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'profile');
   const [savedNotice, setSavedNotice] = useState('');
-  const [selectedProvider, setSelectedProvider] = useState<BillingProviderId>('dodo');
+
 
   // Profile & workspace controlled fields
   const [nameInput, setNameInput] = useState(user.name);
@@ -110,13 +120,18 @@ export function SettingsView({
   const [memberEmail, setMemberEmail] = useState('');
   const [memberRole, setMemberRole] = useState<TeamMember['role']>('Analyst');
 
-  // Notifications
+  // Notifications & Daily Schedule
   const [notifPrefs, setNotifPrefs] = useState({
     weeklyDigest: true,
     displacementAlerts: true,
     newCitations: true,
     productUpdates: false,
+    timezone: 'UTC',
   });
+  const [scheduleStatus, setScheduleStatus] = useState<DailyScheduleStatusResponse | null>(null);
+  const [resendConfigured, setResendConfigured] = useState<boolean | null>(null);
+  const [sendingDigest, setSendingDigest] = useState(false);
+  const [digestError, setDigestError] = useState('');
 
   useEffect(() => {
     if (initialTab) {
@@ -124,17 +139,34 @@ export function SettingsView({
     }
   }, [initialTab]);
 
+
+
   useEffect(() => {
-    if (billingStatus?.entitlement?.provider) {
-      setSelectedProvider(billingStatus.entitlement.provider);
-    } else if (
-      billingStatus?.providers &&
-      !billingStatus.providers.dodo.configured &&
-      billingStatus.providers.lemon_squeezy.configured
-    ) {
-      setSelectedProvider('lemon_squeezy');
-    }
-  }, [billingStatus]);
+    if (!isCloudAccount) return;
+    let active = true;
+    Promise.all([
+      fetchNotificationPreferences().catch(() => null),
+      fetchScheduleStatus().catch(() => null),
+    ]).then(([prefRes, schedRes]) => {
+      if (!active) return;
+      if (prefRes) {
+        setResendConfigured(prefRes.configured);
+        setNotifPrefs({
+          weeklyDigest: prefRes.preferences.weeklyDigest,
+          displacementAlerts: prefRes.preferences.displacementAlerts,
+          newCitations: prefRes.preferences.newCitations,
+          productUpdates: prefRes.preferences.productUpdates,
+          timezone: prefRes.preferences.timezone || schedRes?.timezone || 'UTC',
+        });
+      }
+      if (schedRes) {
+        setScheduleStatus(schedRes);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isCloudAccount]);
 
   const effectivePlanId = isCloudAccount
     ? billingStatus?.entitlement?.planId ?? user.planId
@@ -191,6 +223,8 @@ export function SettingsView({
     flashSaved('Team roster updated.');
   };
 
+  const lemonReady = Boolean(billingStatus?.providers?.lemon_squeezy?.configured);
+
   const handlePlanAction = async (planId: PricingPlan['id']) => {
     if (!isCloudAccount) {
       onUpdateUser({ planId });
@@ -205,8 +239,13 @@ export function SettingsView({
       return;
     }
 
+    if (!lemonReady) {
+      flashSaved('Lemon Squeezy checkout is not configured yet on this server.');
+      return;
+    }
+
     if (onStartCheckout) {
-      await onStartCheckout(selectedProvider, planId);
+      await onStartCheckout('lemon_squeezy', planId);
     }
   };
 
@@ -548,49 +587,22 @@ export function SettingsView({
                     />
                   </div>
 
-                  <div className="pt-2 border-t border-[#EAE0D5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <div className="text-xs font-semibold text-[#0D1520]">
-                        Checkout provider (Merchant of Record)
-                      </div>
-                      <div className="text-[11px] text-[#5A6270]">
-                        Choose Dodo Payments or Lemon Squeezy for global tax-handled checkout.
-                      </div>
+                  {!lemonReady ? (
+                    <div className="pt-2 border-t border-[#EAE0D5] text-[11px] text-[#5A6270]">
+                      Paid checkout is in early access. Your Free plan runs live right now with 15
+                      monthly AI checks—no payment keys needed to get started.
                     </div>
-
-                    <div className="inline-flex items-center gap-1 p-1 bg-white border border-[#E5DBD0] rounded-xl self-start">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedProvider('dodo')}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                          selectedProvider === 'dodo'
-                            ? 'bg-[#0D1520] text-white'
-                            : 'text-[#4B5563] hover:text-[#0D1520]'
-                        }`}
-                      >
-                        Dodo Payments
-                        {billingStatus?.providers?.dodo?.configured ? ' · Ready' : ''}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedProvider('lemon_squeezy')}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
-                          selectedProvider === 'lemon_squeezy'
-                            ? 'bg-[#0D1520] text-white'
-                            : 'text-[#4B5563] hover:text-[#0D1520]'
-                        }`}
-                      >
-                        Lemon Squeezy
-                        {billingStatus?.providers?.lemon_squeezy?.configured ? ' · Ready' : ''}
-                      </button>
+                  ) : (
+                    <div className="pt-2 border-t border-[#EAE0D5] text-[11px] text-[#5A6270]">
+                      Checkout powered securely by <strong>Lemon Squeezy</strong>.
                     </div>
-                  </div>
+                  )}
                 </div>
               ) : (
                 <div className="p-3.5 rounded-xl bg-[#FAF5EF] border border-[#EDE4DA] text-xs text-[#5A6270]">
                   You are exploring the local <strong>Demo Workspace</strong>. Plan switching below
-                  previews tier layouts locally—sign in with Google or email to start a real Dodo
-                  Payments or Lemon Squeezy checkout.
+                  previews tier layouts locally—sign in with Google or email to save your Free
+                  workspace in the cloud.
                 </div>
               )}
 
@@ -600,7 +612,8 @@ export function SettingsView({
                   const isFree = plan.monthlyPrice === 0;
                   const price = calculatePlanPrice(plan.monthlyPrice, user.billingCycle);
                   const isBusy = billingBusyPlan === plan.id;
-                  const disableFreeButton = isCurrent || (isCloudAccount && isFree && !billingStatus?.entitlement?.provider);
+                  const disableFreeButton =
+                    isCurrent || (isCloudAccount && isFree && !billingStatus?.entitlement?.provider);
 
                   return (
                     <div
@@ -649,6 +662,8 @@ export function SettingsView({
                             ? 'bg-[#FCE5D2] text-[#9A4212] cursor-default'
                             : disableFreeButton
                             ? 'bg-[#F2EAE1] text-[#6B7280] cursor-not-allowed'
+                            : isCloudAccount && !isFree && !lemonReady
+                            ? 'bg-[#F5ECE3] hover:bg-[#ECE0D3] text-[#0D1520] cursor-pointer'
                             : 'bg-[#0D1520] hover:bg-[#1E293B] text-white cursor-pointer disabled:opacity-60'
                         }`}
                       >
@@ -663,9 +678,9 @@ export function SettingsView({
                                 : 'Default free tier'
                               : 'Switch to Free'
                             : isCloudAccount
-                            ? `Upgrade via ${
-                                selectedProvider === 'dodo' ? 'Dodo' : 'Lemon Squeezy'
-                              }`
+                            ? lemonReady
+                              ? 'Upgrade via Lemon Squeezy'
+                              : 'Checkout opening soon'
                             : `Switch to ${plan.name}`}
                         </span>
                       </button>
@@ -678,21 +693,181 @@ export function SettingsView({
 
           {activeTab === 'notifications' && (
             <div className="space-y-5 max-w-xl">
-              <div>
-                <h2 className="font-display text-lg font-bold text-[#0D1520]">
-                  Notification preferences
-                </h2>
-                <p className="mt-0.5 text-xs text-[#5A6270]">
-                  Choose which AI visibility alerts are sent to {user.email}.
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#0D1520]">
+                    Notification preferences
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#5A6270]">
+                    Choose which AI visibility updates and digests are sent to {user.email}.
+                  </p>
+                </div>
+
+                {isCloudAccount && resendConfigured !== null && (
+                  <span
+                    className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border self-start ${
+                      resendConfigured
+                        ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                        : 'text-[#6B7280] bg-[#FAF5EF] border-[#EDE4DA]'
+                    }`}
+                  >
+                    {resendConfigured ? 'Resend delivery active' : 'Resend key not set'}
+                  </span>
+                )}
+              </div>
+
+              {digestError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{digestError}</span>
+                </div>
+              )}
+
+              {/* Daily 12:00 AM Schedule & Timezone Card */}
+              <div className="p-4 rounded-xl bg-[#FAF5EF] border border-[#EDE4DA] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-[#FF5A0A]" />
+                    <span className="text-sm font-semibold text-[#0D1520]">
+                      Daily monitoring time · 12:00 AM
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
+                      effectivePlanId !== 'free'
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-[#F2EAE1] text-[#5A6270]'
+                    }`}
+                  >
+                    {effectivePlanId !== 'free'
+                      ? 'Automated daily at 12:00 AM'
+                      : 'Free tier · Manual only'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-[#5A6270] leading-relaxed">
+                  Paid workspaces run active prompts once per day at <strong>12:00 AM</strong> in
+                  your selected timezone (staggered at :05 / :35 past the hour to avoid midnight AI
+                  API spikes).
                 </p>
+
+                <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
+                  <div className="flex-1">
+                    <label
+                      htmlFor="schedule-timezone-select"
+                      className="block text-[11px] font-semibold text-[#374151] mb-1"
+                    >
+                      Monitoring & digest timezone
+                    </label>
+                    <select
+                      id="schedule-timezone-select"
+                      value={notifPrefs.timezone}
+                      onChange={async (e) => {
+                        const tz = e.target.value;
+                        setNotifPrefs((prev) => ({ ...prev, timezone: tz }));
+                        if (isCloudAccount) {
+                          try {
+                            await saveNotificationPreferences({ timezone: tz });
+                            const nextSched = await fetchScheduleStatus().catch(() => null);
+                            if (nextSched) setScheduleStatus(nextSched);
+                            flashSaved(`Daily 12:00 AM timezone updated to ${tz}.`);
+                          } catch {
+                            flashSaved('Saved timezone locally.');
+                          }
+                        } else {
+                          flashSaved(`Daily schedule timezone set to ${tz}.`);
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-xs font-medium bg-white border border-[#E5DBD0] rounded-xl text-[#0D1520] focus:outline-none focus:border-[#FF5A0A]"
+                    >
+                      {(scheduleStatus?.timezoneOptions ?? [
+                        { id: 'UTC', label: 'UTC (Coordinated Universal Time)', offsetHint: 'Recommended default' },
+                        { id: 'America/New_York', label: 'US Eastern (New York)', offsetHint: 'EST / EDT' },
+                        { id: 'America/Chicago', label: 'US Central (Chicago)', offsetHint: 'CST / CDT' },
+                        { id: 'America/Los_Angeles', label: 'US Pacific (Los Angeles)', offsetHint: 'PST / PDT' },
+                        { id: 'Europe/London', label: 'UK (London)', offsetHint: 'GMT / BST' },
+                        { id: 'Europe/Berlin', label: 'Central Europe (Berlin)', offsetHint: 'CET / CEST' },
+                        { id: 'Asia/Kolkata', label: 'India Standard Time (Kolkata)', offsetHint: 'IST · UTC+5:30' },
+                        { id: 'Asia/Singapore', label: 'Singapore (SGT)', offsetHint: 'UTC+8' },
+                        { id: 'Asia/Tokyo', label: 'Japan (Tokyo)', offsetHint: 'JST · UTC+9' },
+                        { id: 'Australia/Sydney', label: 'Australia Eastern (Sydney)', offsetHint: 'AEST / AEDT' },
+                      ]).map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label} ({opt.offsetHint})
+                        </option>
+                      ))}
+                      {![
+                        'UTC',
+                        'America/New_York',
+                        'America/Chicago',
+                        'America/Los_Angeles',
+                        'Europe/London',
+                        'Europe/Berlin',
+                        'Asia/Kolkata',
+                        'Asia/Singapore',
+                        'Asia/Tokyo',
+                        'Australia/Sydney',
+                      ].includes(notifPrefs.timezone) && (
+                        <option value={notifPrefs.timezone}>{notifPrefs.timezone}</option>
+                      )}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const detected =
+                        Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+                      setNotifPrefs((prev) => ({ ...prev, timezone: detected }));
+                      if (isCloudAccount) {
+                        try {
+                          await saveNotificationPreferences({ timezone: detected });
+                          const nextSched = await fetchScheduleStatus().catch(() => null);
+                          if (nextSched) setScheduleStatus(nextSched);
+                          flashSaved(`Detected timezone synced (${detected}).`);
+                        } catch {
+                          flashSaved(`Set to ${detected}.`);
+                        }
+                      } else {
+                        flashSaved(`Set to ${detected}.`);
+                      }
+                    }}
+                    className="px-3 py-2 text-xs font-semibold text-[#0D1520] bg-white hover:bg-[#F5ECE3] border border-[#E5DBD0] rounded-xl cursor-pointer whitespace-nowrap"
+                  >
+                    Use local timezone
+                  </button>
+                </div>
+
+                {scheduleStatus?.latestSummary && (
+                  <div className="pt-2 border-t border-[#E8DED3] text-[11px] text-[#5A6270] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Last run: <strong>{scheduleStatus.latestSummary.localDate}</strong> (
+                      {scheduleStatus.latestSummary.checksExecuted} checks ·{' '}
+                      {scheduleStatus.latestSummary.mentionsFound} mentions)
+                    </span>
+                    {scheduleStatus.nextRunAt && (
+                      <span>
+                        Next 12:00 AM window:{' '}
+                        <strong>
+                          {new Intl.DateTimeFormat('en-US', {
+                            timeZone: notifPrefs.timezone,
+                            month: 'short',
+                            day: 'numeric',
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          }).format(new Date(scheduleStatus.nextRunAt))}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="divide-y divide-[#F0E8DE]">
                 {[
                   {
                     key: 'weeklyDigest' as const,
-                    title: 'Weekly visibility digest',
-                    desc: 'Executive summary of visibility share, mention rate, and top movements every Monday.',
+                    title: 'Daily visibility digest',
+                    desc: 'Executive summary of visibility share, mention rate, and top movements sent after your daily 12:00 AM run.',
                   },
                   {
                     key: 'displacementAlerts' as const,
@@ -721,15 +896,70 @@ export function SettingsView({
                     <input
                       type="checkbox"
                       checked={notifPrefs[item.key]}
-                      onChange={(e) => {
-                        setNotifPrefs((prev) => ({ ...prev, [item.key]: e.target.checked }));
-                        flashSaved('Notification preference updated.');
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        const nextPrefs = { ...notifPrefs, [item.key]: checked };
+                        setNotifPrefs(nextPrefs);
+                        if (isCloudAccount) {
+                          try {
+                            await saveNotificationPreferences({ [item.key]: checked });
+                            flashSaved('Notification preferences synced to server.');
+                          } catch {
+                            flashSaved('Saved locally.');
+                          }
+                        } else {
+                          flashSaved('Notification preference updated.');
+                        }
                       }}
                       className="mt-1 w-4 h-4 accent-[#FF5A0A] cursor-pointer"
                     />
                   </label>
                 ))}
               </div>
+
+              {isCloudAccount && (
+                <div className="pt-4 border-t border-[#F0E8DE] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <p className="text-xs text-[#5A6270]">
+                    Send an immediate AI visibility snapshot email for{' '}
+                    <strong>{websites[0]?.brandName ?? 'your primary site'}</strong>.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={sendingDigest}
+                    onClick={async () => {
+                      const primary = websites[0];
+                      setDigestError('');
+                      setSendingDigest(true);
+                      try {
+                        const res = await sendVisibilityDigestEmail({
+                          brandName: primary?.brandName ?? 'RankSignal',
+                          domain: primary?.domain ?? 'ranksignal.io',
+                          visibilityScore: primary?.visibilityScore ?? 78,
+                          mentionRate: primary?.mentionRate ?? 38,
+                          shareOfVoice: primary?.shareOfVoice ?? 41.6,
+                        });
+                        flashSaved(`Visibility digest sent to ${res.recipient}.`);
+                      } catch (err) {
+                        setDigestError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Unable to send visibility digest email right now.'
+                        );
+                      } finally {
+                        setSendingDigest(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D1520] hover:bg-[#1E293B] disabled:opacity-60 rounded-xl cursor-pointer shrink-0"
+                  >
+                    {sendingDigest ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>Send visibility digest</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

@@ -1,10 +1,12 @@
 export type PlanTierId = 'free' | 'starter' | 'growth' | 'agency';
 export type BillingCycleId = 'monthly' | 'annual';
-export type BillingProviderId = 'dodo' | 'lemon_squeezy';
+export type BillingProviderId = 'lemon_squeezy';
 
 export interface KvLike {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete?(key: string): Promise<void>;
+  list?(options?: { prefix?: string; limit?: number }): Promise<{ keys: { name: string }[] }>;
 }
 
 export interface BillingEntitlementRecord {
@@ -22,15 +24,12 @@ export interface BillingEntitlementRecord {
 export interface MonthlyUsageRecord {
   monthKey: string; // YYYY-MM
   count: number;
+  resetAtIso?: string;
   updatedAt: string;
 }
 
 export interface BillingEnvConfig {
   appUrl?: string;
-  dodoApiKey?: string;
-  dodoWebhookKey?: string;
-  dodoEnv?: string; // 'test' | 'live'
-  dodoProductIds?: Partial<Record<`${Exclude<PlanTierId, 'free'>}_${BillingCycleId}`, string>>;
   lemonApiKey?: string;
   lemonStoreId?: string;
   lemonWebhookSecret?: string;
@@ -44,9 +43,11 @@ export const PLAN_MONTHLY_CHECK_LIMITS: Record<PlanTierId, number> = {
   agency: 10800,
 };
 
+export const DEFAULT_FOUNDER_ADMIN_EMAIL = 'rudrathod.69@gmail.com';
+const ENTITLEMENTS_INDEX_KEY = 'admin:entitlements_index';
+
 const PAID_PLANS = new Set<Exclude<PlanTierId, 'free'>>(['starter', 'growth', 'agency']);
 
-// Shared fallback in-memory stores (overridden by Cloudflare BILLING_KV when configured)
 const memoryEntitlements = new Map<string, BillingEntitlementRecord>();
 const memoryMonthlyUsage = new Map<string, MonthlyUsageRecord>();
 
@@ -76,6 +77,26 @@ export function normalizePlanTier(value: unknown): PlanTierId {
 
 export function normalizeBillingCycle(value: unknown): BillingCycleId {
   return value === 'annual' ? 'annual' : 'monthly';
+}
+
+export function resolveAdminEmails(override?: string): string[] {
+  const raw = (override ?? readEnv('ADMIN_EMAILS')).trim();
+  const set = new Set<string>([DEFAULT_FOUNDER_ADMIN_EMAIL.toLowerCase()]);
+  if (raw) {
+    for (const part of raw.split(',')) {
+      const cleaned = part.trim().toLowerCase();
+      if (cleaned && cleaned.includes('@')) {
+        set.add(cleaned);
+      }
+    }
+  }
+  return Array.from(set);
+}
+
+export function isAdminEmail(email: string | undefined, adminEmailsOverride?: string): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return resolveAdminEmails(adminEmailsOverride).includes(normalized);
 }
 
 export function canUseEngineOnPlan(planId: PlanTierId, engine: string): boolean {
@@ -125,6 +146,21 @@ export async function getStoredEntitlement(
   );
 }
 
+async function addUidToEntitlementsIndex(uid: string, kv?: KvLike): Promise<void> {
+  if (!kv) return;
+  try {
+    const raw = await kv.get(ENTITLEMENTS_INDEX_KEY);
+    const list: string[] = raw ? (JSON.parse(raw) as string[]) : [];
+    if (!Array.isArray(list)) return;
+    if (!list.includes(uid)) {
+      const next = [uid, ...list].slice(0, 250);
+      await kv.put(ENTITLEMENTS_INDEX_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // Ignore KV index write failure
+  }
+}
+
 export async function saveStoredEntitlement(
   record: BillingEntitlementRecord,
   kv?: KvLike
@@ -132,7 +168,111 @@ export async function saveStoredEntitlement(
   memoryEntitlements.set(record.uid, record);
   if (kv) {
     await kv.put(`entitlement:${record.uid}`, JSON.stringify(record));
+    await addUidToEntitlementsIndex(record.uid, kv);
   }
+}
+
+export async function ensureUserEntitlementIndexed(params: {
+  uid: string;
+  email?: string;
+  kv?: KvLike;
+}): Promise<BillingEntitlementRecord> {
+  const current = await getStoredEntitlement(params.uid, params.kv);
+  const alreadyPersisted =
+    memoryEntitlements.has(params.uid) ||
+    current.updatedAt !== new Date(0).toISOString();
+  const needsEmailUpdate = Boolean(params.email && !current.email);
+
+  if (!alreadyPersisted || needsEmailUpdate) {
+    const next: BillingEntitlementRecord = {
+      ...current,
+      uid: params.uid,
+      email: params.email || current.email,
+      updatedAt:
+        current.updatedAt === new Date(0).toISOString()
+          ? new Date().toISOString()
+          : current.updatedAt,
+    };
+    await saveStoredEntitlement(next, params.kv);
+    return next;
+  }
+  return current;
+}
+
+export async function listAllStoredEntitlements(
+  kv?: KvLike
+): Promise<BillingEntitlementRecord[]> {
+  const byUid = new Map<string, BillingEntitlementRecord>();
+  for (const [uid, record] of memoryEntitlements.entries()) {
+    byUid.set(uid, record);
+  }
+
+  if (kv) {
+    const uids = new Set<string>();
+    try {
+      if (typeof kv.list === 'function') {
+        const listed = await kv.list({ prefix: 'entitlement:', limit: 250 });
+        for (const item of listed.keys ?? []) {
+          if (item.name.startsWith('entitlement:')) {
+            uids.add(item.name.slice('entitlement:'.length));
+          }
+        }
+      }
+      const indexRaw = await kv.get(ENTITLEMENTS_INDEX_KEY);
+      if (indexRaw) {
+        const parsed = JSON.parse(indexRaw) as string[];
+        if (Array.isArray(parsed)) {
+          for (const id of parsed) {
+            if (typeof id === 'string' && id) uids.add(id);
+          }
+        }
+      }
+    } catch {
+      // Fall back cleanly to memory entries
+    }
+
+    for (const uid of uids) {
+      if (!byUid.has(uid)) {
+        const rec = await getStoredEntitlement(uid, kv);
+        if (rec.updatedAt !== new Date(0).toISOString()) {
+          byUid.set(uid, rec);
+        }
+      }
+    }
+  }
+
+  return Array.from(byUid.values()).sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt)
+  );
+}
+
+export async function getMonthlyUsageRecord(
+  uid: string,
+  kv?: KvLike,
+  now = new Date()
+): Promise<MonthlyUsageRecord> {
+  const monthKey = getCurrentMonthKey(now);
+  const storageKey = `usage:${uid}:${monthKey}`;
+  if (kv) {
+    try {
+      const raw = await kv.get(storageKey);
+      if (raw) {
+        return JSON.parse(raw) as MonthlyUsageRecord;
+      }
+    } catch {
+      // Fall back to memory store
+    }
+  }
+
+  const memoryKey = `${uid}:${monthKey}`;
+  return (
+    memoryMonthlyUsage.get(memoryKey) ?? {
+      monthKey,
+      count: 0,
+      resetAtIso: getMonthStartIso(now),
+      updatedAt: new Date(0).toISOString(),
+    }
+  );
 }
 
 export async function getMonthlyUsageCount(
@@ -140,50 +280,57 @@ export async function getMonthlyUsageCount(
   kv?: KvLike,
   now = new Date()
 ): Promise<number> {
-  const monthKey = getCurrentMonthKey(now);
-  const storageKey = `usage:${uid}:${monthKey}`;
-  if (kv) {
-    try {
-      const raw = await kv.get(storageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw) as MonthlyUsageRecord;
-        if (parsed.monthKey === monthKey && Number.isFinite(parsed.count)) {
-          return parsed.count;
-        }
-      }
-    } catch {
-      // Ignore KV parse issues
-    }
-  }
-  const mem = memoryMonthlyUsage.get(storageKey);
-  return mem && mem.monthKey === monthKey ? mem.count : 0;
+  const rec = await getMonthlyUsageRecord(uid, kv, now);
+  return rec.count;
 }
 
 export async function incrementMonthlyUsageCount(
   uid: string,
-  baselineCount = 0,
+  currentCount: number,
   kv?: KvLike,
   now = new Date()
 ): Promise<number> {
   const monthKey = getCurrentMonthKey(now);
   const storageKey = `usage:${uid}:${monthKey}`;
-  const current = await getMonthlyUsageCount(uid, kv, now);
-  const nextCount = Math.max(current, baselineCount) + 1;
+  const memoryKey = `${uid}:${monthKey}`;
+  const nextCount = currentCount + 1;
+
   const payload: MonthlyUsageRecord = {
     monthKey,
     count: nextCount,
-    updatedAt: now.toISOString(),
+    resetAtIso: getMonthStartIso(now),
+    updatedAt: new Date().toISOString(),
   };
-  memoryMonthlyUsage.set(storageKey, payload);
+
+  memoryMonthlyUsage.set(memoryKey, payload);
   if (kv) {
     await kv.put(storageKey, JSON.stringify(payload), { expirationTtl: 60 * 60 * 24 * 45 });
   }
   return nextCount;
 }
 
-// ---------------------------------------------------------------------------
-// Provider Environment Resolution & Availability
-// ---------------------------------------------------------------------------
+export async function resetMonthlyUsageCount(
+  uid: string,
+  kv?: KvLike,
+  now = new Date()
+): Promise<number> {
+  const monthKey = getCurrentMonthKey(now);
+  const storageKey = `usage:${uid}:${monthKey}`;
+  const memoryKey = `${uid}:${monthKey}`;
+
+  const payload: MonthlyUsageRecord = {
+    monthKey,
+    count: 0,
+    resetAtIso: getMonthStartIso(now),
+    updatedAt: new Date().toISOString(),
+  };
+  memoryMonthlyUsage.set(storageKey, payload);
+  if (kv) {
+    await kv.put(storageKey, JSON.stringify(payload), { expirationTtl: 60 * 60 * 24 * 45 });
+  }
+  return 0;
+}
+
 function readEnv(key: string): string {
   if (typeof process !== 'undefined' && process?.env && typeof process.env[key] === 'string') {
     return process.env[key]!.trim();
@@ -194,17 +341,6 @@ function readEnv(key: string): string {
 export function resolveBillingConfig(override?: Partial<BillingEnvConfig>): BillingEnvConfig {
   return {
     appUrl: (override?.appUrl ?? readEnv('APP_URL')).replace(/\/+$/, ''),
-    dodoApiKey: override?.dodoApiKey ?? readEnv('DODO_PAYMENTS_API_KEY'),
-    dodoWebhookKey: override?.dodoWebhookKey ?? readEnv('DODO_PAYMENTS_WEBHOOK_KEY'),
-    dodoEnv: override?.dodoEnv ?? (readEnv('DODO_PAYMENTS_ENV') || 'test'),
-    dodoProductIds: {
-      starter_monthly: override?.dodoProductIds?.starter_monthly ?? readEnv('DODO_PRODUCT_STARTER_MONTHLY'),
-      starter_annual: override?.dodoProductIds?.starter_annual ?? readEnv('DODO_PRODUCT_STARTER_ANNUAL'),
-      growth_monthly: override?.dodoProductIds?.growth_monthly ?? readEnv('DODO_PRODUCT_GROWTH_MONTHLY'),
-      growth_annual: override?.dodoProductIds?.growth_annual ?? readEnv('DODO_PRODUCT_GROWTH_ANNUAL'),
-      agency_monthly: override?.dodoProductIds?.agency_monthly ?? readEnv('DODO_PRODUCT_AGENCY_MONTHLY'),
-      agency_annual: override?.dodoProductIds?.agency_annual ?? readEnv('DODO_PRODUCT_AGENCY_ANNUAL'),
-    },
     lemonApiKey: override?.lemonApiKey ?? readEnv('LEMONSQUEEZY_API_KEY'),
     lemonStoreId: override?.lemonStoreId ?? readEnv('LEMONSQUEEZY_STORE_ID'),
     lemonWebhookSecret: override?.lemonWebhookSecret ?? readEnv('LEMONSQUEEZY_WEBHOOK_SECRET'),
@@ -220,25 +356,16 @@ export function resolveBillingConfig(override?: Partial<BillingEnvConfig>): Bill
 }
 
 export function getBillingProvidersStatus(config: BillingEnvConfig): {
-  dodo: { configured: boolean; mode: 'test' | 'live' };
   lemon_squeezy: { configured: boolean };
 } {
-  const hasAnyDodoProduct = Object.values(config.dodoProductIds ?? {}).some(Boolean);
   const hasAnyLemonVariant = Object.values(config.lemonVariantIds ?? {}).some(Boolean);
   return {
-    dodo: {
-      configured: Boolean(config.dodoApiKey && hasAnyDodoProduct),
-      mode: config.dodoEnv === 'live' ? 'live' : 'test',
-    },
     lemon_squeezy: {
       configured: Boolean(config.lemonApiKey && config.lemonStoreId && hasAnyLemonVariant),
     },
   };
 }
 
-// ---------------------------------------------------------------------------
-// Web Crypto Timing-Safe Helpers
-// ---------------------------------------------------------------------------
 function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -254,255 +381,6 @@ function bytesToHex(bytes: Uint8Array): string {
     .join('');
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------------------
-// Dodo Payments (Checkout, Portal, Standard Webhooks Verification)
-// ---------------------------------------------------------------------------
-export function getDodoBaseUrl(config: BillingEnvConfig): string {
-  if (config.dodoEnv === 'live' || config.dodoApiKey?.startsWith('dodo_live_')) {
-    return 'https://live.dodopayments.com';
-  }
-  return 'https://test.dodopayments.com';
-}
-
-export async function verifyDodoWebhookSignature(params: {
-  rawBody: string;
-  webhookId: string;
-  webhookTimestamp: string;
-  webhookSignature: string;
-  secret: string;
-  nowSeconds?: number;
-}): Promise<boolean> {
-  const { rawBody, webhookId, webhookTimestamp, webhookSignature, secret } = params;
-  if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature || !secret) {
-    return false;
-  }
-
-  const ts = Number(webhookTimestamp);
-  const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) {
-    return false;
-  }
-
-  const cleanSecret = secret.startsWith('whsec_') ? secret.slice(6) : secret;
-  let secretBytes: Uint8Array;
-  try {
-    secretBytes = base64ToBytes(cleanSecret);
-  } catch {
-    secretBytes = new TextEncoder().encode(cleanSecret);
-  }
-
-  const key = await crypto.subtle.importKey(
-    'raw',
-    secretBytes as unknown as BufferSource,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-
-  const signedContent = `${webhookId}.${webhookTimestamp}.${rawBody}`;
-  const mac = new Uint8Array(
-    await crypto.subtle.sign(
-      'HMAC',
-      key,
-      new TextEncoder().encode(signedContent) as unknown as BufferSource
-    )
-  );
-  const expectedB64 = bytesToBase64(mac);
-  const expectedBytes = new TextEncoder().encode(expectedB64);
-
-  // Standard Webhooks header may contain space-delimited entries like "v1,<sig> v1,<sig2>"
-  const candidates = webhookSignature.split(/\s+/).filter(Boolean);
-  for (const candidate of candidates) {
-    const [version, sig] = candidate.split(',', 2);
-    if (version !== 'v1' || !sig) continue;
-    const sigBytes = new TextEncoder().encode(sig);
-    if (constantTimeEqualBytes(expectedBytes, sigBytes)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export async function createDodoCheckoutSession(params: {
-  config: BillingEnvConfig;
-  uid: string;
-  email: string;
-  name: string;
-  planId: Exclude<PlanTierId, 'free'>;
-  billingCycle: BillingCycleId;
-  returnUrl: string;
-  fetchFn?: typeof fetch;
-}): Promise<{ checkoutUrl: string; sessionId: string }> {
-  const { config, uid, email, name, planId, billingCycle, returnUrl } = params;
-  const keyName = `${planId}_${billingCycle}` as const;
-  const productId = config.dodoProductIds?.[keyName];
-  if (!config.dodoApiKey || !productId) {
-    throw new Error(
-      `Dodo Payments is not configured for ${planId} (${billingCycle}). Add DODO_PAYMENTS_API_KEY and DODO_PRODUCT_${planId.toUpperCase()}_${billingCycle.toUpperCase()}.`
-    );
-  }
-
-  const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn(`${getDodoBaseUrl(config)}/checkouts`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${config.dodoApiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      product_cart: [{ product_id: productId, quantity: 1 }],
-      customer: {
-        email,
-        name: name || email.split('@')[0] || 'RankSignal User',
-      },
-      return_url: returnUrl,
-      metadata: {
-        uid,
-        planId,
-        billingCycle,
-      },
-    }),
-  });
-
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const errMsg =
-      typeof data.message === 'string'
-        ? data.message
-        : `Dodo Payments checkout error (${res.status}).`;
-    throw new Error(errMsg);
-  }
-
-  const checkoutUrl = String(data.checkout_url ?? data.url ?? '');
-  const sessionId = String(data.session_id ?? data.id ?? '');
-  if (!checkoutUrl) {
-    throw new Error('Dodo Payments did not return a checkout URL.');
-  }
-
-  return { checkoutUrl, sessionId };
-}
-
-export async function createDodoPortalSession(params: {
-  config: BillingEnvConfig;
-  customerId: string;
-  returnUrl?: string;
-  fetchFn?: typeof fetch;
-}): Promise<string> {
-  const { config, customerId, returnUrl } = params;
-  if (!config.dodoApiKey || !customerId) {
-    throw new Error('Missing Dodo Payments API key or customer ID.');
-  }
-  const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn(
-    `${getDodoBaseUrl(config)}/customers/${encodeURIComponent(customerId)}/customer-portal/sessions`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.dodoApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(returnUrl ? { return_url: returnUrl } : {}),
-    }
-  );
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok || typeof data.link !== 'string') {
-    throw new Error('Unable to open Dodo Payments customer portal.');
-  }
-  return data.link;
-}
-
-export function resolvePlanFromDodoProductId(
-  productId: string | undefined,
-  config: BillingEnvConfig
-): { planId: PlanTierId; billingCycle: BillingCycleId } | null {
-  if (!productId) return null;
-  for (const [k, v] of Object.entries(config.dodoProductIds ?? {})) {
-    if (v && v === productId) {
-      const [planId, billingCycle] = k.split('_') as [PlanTierId, BillingCycleId];
-      return { planId, billingCycle };
-    }
-  }
-  return null;
-}
-
-export function parseDodoWebhookEvent(
-  payload: Record<string, unknown>,
-  config: BillingEnvConfig
-): BillingEntitlementRecord | null {
-  const eventType = String(payload.type ?? '');
-  const data = (payload.data ?? {}) as Record<string, unknown>;
-  const metadata = (data.metadata ?? {}) as Record<string, unknown>;
-  const customer = (data.customer ?? {}) as Record<string, unknown>;
-
-  const uid = typeof metadata.uid === 'string' ? metadata.uid.trim() : '';
-  if (!uid) return null;
-
-  const matchedProduct = resolvePlanFromDodoProductId(
-    typeof data.product_id === 'string' ? data.product_id : undefined,
-    config
-  );
-  const planId = matchedProduct?.planId ?? normalizePlanTier(metadata.planId);
-  const billingCycle = matchedProduct?.billingCycle ?? normalizeBillingCycle(metadata.billingCycle);
-
-  const isRevoke =
-    eventType === 'subscription.cancelled' ||
-    eventType === 'subscription.expired' ||
-    eventType === 'subscription.failed';
-
-  const isOnHold = eventType === 'subscription.on_hold';
-
-  const isActivate =
-    eventType === 'subscription.active' ||
-    eventType === 'subscription.renewed' ||
-    eventType === 'payment.succeeded';
-
-  if (!isActivate && !isRevoke && !isOnHold) {
-    return null;
-  }
-
-  return {
-    uid,
-    email: typeof customer.email === 'string' ? customer.email : undefined,
-    planId: isRevoke ? 'free' : planId,
-    billingCycle,
-    provider: 'dodo',
-    status: isRevoke ? 'expired' : isOnHold ? 'on_hold' : 'active',
-    customerId:
-      typeof customer.customer_id === 'string'
-        ? customer.customer_id
-        : typeof data.customer_id === 'string'
-        ? data.customer_id
-        : undefined,
-    subscriptionId:
-      typeof data.subscription_id === 'string'
-        ? data.subscription_id
-        : typeof data.payment_id === 'string'
-        ? data.payment_id
-        : undefined,
-    updatedAt: new Date().toISOString(),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Lemon Squeezy (Checkout, Portal, X-Signature Verification)
-// ---------------------------------------------------------------------------
 export async function verifyLemonSqueezyWebhookSignature(params: {
   rawBody: string;
   signatureHeader: string;

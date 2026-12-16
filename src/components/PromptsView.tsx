@@ -20,6 +20,7 @@ import { DemoDataBanner, EmptyStateCard } from './UiStates';
 interface PromptsViewProps {
   prompts: TrackedPromptItem[];
   maxPrompts: number;
+  cadenceLabel?: string;
   initialOpenCreate?: boolean;
   onConsumeInitialCreate?: () => void;
   onCreatePrompt: (payload: {
@@ -43,6 +44,7 @@ const ALL_ENGINES: Exclude<EngineFilter, 'all'>[] = [
 export function PromptsView({
   prompts,
   maxPrompts,
+  cadenceLabel = 'Daily monitoring',
   initialOpenCreate = false,
   onConsumeInitialCreate,
   onCreatePrompt,
@@ -137,7 +139,10 @@ export function PromptsView({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs font-medium text-[#5A6270] bg-[#FAF5EF] border border-[#EDE4DA] px-2.5 py-1 rounded-lg whitespace-nowrap">
+            {cadenceLabel === 'Manual checks only' ? cadenceLabel : `${cadenceLabel} · 12:00 AM`}
+          </span>
           <span
             className={`text-xs font-medium tabular-nums ${
               atPromptCap ? 'text-[#D94A08] font-semibold' : 'text-[#5A6270]'

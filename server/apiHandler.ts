@@ -2,29 +2,53 @@ import {
   canUseEngineOnPlan,
   canUseExportsAndBriefs,
   canUseWhiteLabelExport,
-  createDodoCheckoutSession,
-  createDodoPortalSession,
   createLemonSqueezyCheckoutSession,
+  ensureUserEntitlementIndexed,
   fetchLemonSqueezyPortalUrl,
   getBillingProvidersStatus,
   getMonthlyCheckLimit,
   getMonthlyUsageCount,
+  getMonthlyUsageRecord,
   getMonthStartIso,
   getStoredEntitlement,
   incrementMonthlyUsageCount,
+  isAdminEmail,
   isPaidPlanId,
+  listAllStoredEntitlements,
   normalizeBillingCycle,
-  parseDodoWebhookEvent,
+  normalizePlanTier,
   parseLemonSqueezyWebhookEvent,
+  resetMonthlyUsageCount,
   resolveBillingConfig,
   saveStoredEntitlement,
-  verifyDodoWebhookSignature,
   verifyLemonSqueezyWebhookSignature,
+  type BillingEntitlementRecord,
   type BillingEnvConfig,
   type BillingProviderId,
   type KvLike,
+  type PlanTierId,
 } from './billing.ts';
 import {
+  buildAdminUpdateEmailPayload,
+  buildAllSampleEmails,
+  buildOtpEmailPayload,
+  buildPlanActivatedEmailPayload,
+  buildVisibilityDigestEmailPayload,
+  buildWelcomeEmailPayload,
+  createOtpChallengeForUser,
+  getNotificationPreferences,
+  hasWelcomeEmailBeenSent,
+  isResendConfigured,
+  markWelcomeEmailSent,
+  maskEmailAddress,
+  resolveEmailConfig,
+  saveNotificationPreferences,
+  sendResendEmail,
+  verifyOtpChallengeForUser,
+  type EmailEnvConfig,
+} from './email.ts';
+import {
+  checkFirestoreAdminGrantViaRest,
   countUserMonthlyRunsViaFirestoreRest,
   extractBearerToken,
   verifyFirebaseIdToken,
@@ -52,10 +76,29 @@ import {
   extractCitationsFromSteps,
   type InteractionStepLike,
 } from './visibilityAnalyzer.ts';
+import {
+  DEFAULT_CRON_EXPRESSION,
+  getLatestAutomatedRuns,
+  getLatestDailyRunSummary,
+  getNextMidnightRunIso,
+  getWorkspaceSchedule,
+  MONITORING_TIMEZONE_OPTIONS,
+  normalizeMonitoringTimezone,
+  runDailyScheduledBatch,
+  saveWorkspaceSchedule,
+} from './scheduler.ts';
 
 const DOMAIN_REGEX = /^[a-z0-9][a-z0-9.-]{1,118}[a-z0-9]$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const FIRESTORE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const MAX_JSON_BODY_BYTES = 64 * 1024; // 64 KiB
+
+const PLAN_MONTHLY_PRICE_USD: Record<PlanTierId, number> = {
+  free: 0,
+  starter: 59,
+  growth: 349,
+  agency: 899,
+};
 
 export interface ApiHandlerContext {
   geminiApiKey?: string;
@@ -63,12 +106,15 @@ export interface ApiHandlerContext {
   nvidiaModelOverrides?: Record<string, string | undefined>;
   firebaseProjectId?: string;
   firebaseDatabaseId?: string;
+  adminEmails?: string;
+  emailConfig?: Partial<EmailEnvConfig>;
   billingKv?: KvLike;
   billingConfig?: Partial<BillingEnvConfig>;
   clientIp?: string;
   runtime?: 'cloudflare-workers' | 'node-express';
   /** Optional dependency overrides for deterministic unit tests */
   verifyToken?: (token: string) => Promise<VerifiedFirebaseUser>;
+  checkAdminGrant?: (params: { idToken: string; uid: string }) => Promise<boolean>;
   countMonthlyRuns?: (params: { idToken: string; uid: string; monthStartIso: string }) => Promise<number | null>;
   fetchFn?: typeof fetch;
 }
@@ -308,28 +354,81 @@ async function authenticateRequest(
   }
 }
 
+async function isCallerAdmin(
+  user: VerifiedFirebaseUser,
+  idToken: string,
+  context: ApiHandlerContext
+): Promise<boolean> {
+  if (!user.emailVerified) return false;
+  if (isAdminEmail(user.email, context.adminEmails)) return true;
+  if (context.checkAdminGrant) {
+    return context.checkAdminGrant({ idToken, uid: user.uid });
+  }
+  if (context.verifyToken) {
+    return false;
+  }
+  return checkFirestoreAdminGrantViaRest({
+    idToken,
+    uid: user.uid,
+    projectId: context.firebaseProjectId,
+    databaseId: context.firebaseDatabaseId,
+    fetchFn: context.fetchFn,
+  });
+}
+
+async function authorizeAdminRequest(
+  request: Request,
+  context: ApiHandlerContext
+): Promise<
+  | { ok: true; user: VerifiedFirebaseUser; idToken: string }
+  | { ok: false; response: Response }
+> {
+  const authResult = await authenticateRequest(request, context);
+  if (!authResult.ok) return authResult;
+  const allowed = await isCallerAdmin(authResult.user, authResult.idToken, context);
+  if (!allowed) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error: 'Founder Admin permissions are required for this action.',
+          code: 'ADMIN_REQUIRED',
+        },
+        403
+      ),
+    };
+  }
+  return authResult;
+}
+
 async function getAuthoritativeUsageCount(params: {
   uid: string;
   idToken: string;
   context: ApiHandlerContext;
 }): Promise<number> {
-  const kvUsed = await getMonthlyUsageCount(params.uid, params.context.billingKv);
+  const usageRec = await getMonthlyUsageRecord(params.uid, params.context.billingKv);
+  const baseMonthStart = getMonthStartIso();
+  const effectiveSinceIso =
+    usageRec.resetAtIso && usageRec.resetAtIso > baseMonthStart
+      ? usageRec.resetAtIso
+      : baseMonthStart;
+
   const firestoreCounter = params.context.countMonthlyRuns
     ? await params.context.countMonthlyRuns({
         idToken: params.idToken,
         uid: params.uid,
-        monthStartIso: getMonthStartIso(),
+        monthStartIso: effectiveSinceIso,
       })
     : await countUserMonthlyRunsViaFirestoreRest({
         idToken: params.idToken,
         uid: params.uid,
-        monthStartIso: getMonthStartIso(),
+        monthStartIso: effectiveSinceIso,
         projectId: params.context.firebaseProjectId,
         databaseId: params.context.firebaseDatabaseId,
         fetchFn: params.context.fetchFn,
       });
 
-  return Math.max(kvUsed, firestoreCounter ?? 0);
+  return Math.max(usageRec.count, firestoreCounter ?? 0);
 }
 
 export async function handleApiRequest(
@@ -348,52 +447,13 @@ export async function handleApiRequest(
 
   const billingConfig = resolveBillingConfig(context.billingConfig);
   const billingProviders = getBillingProvidersStatus(billingConfig);
+  const emailConfig = resolveEmailConfig({
+    appUrl: billingConfig.appUrl,
+    ...context.emailConfig,
+  });
+  const resendConfigured = isResendConfigured(emailConfig);
 
-  // -------------------------------------------------------------------------
-  // POST /api/webhooks/dodo — Dodo Payments Standard Webhooks (Raw Body Verified)
-  // -------------------------------------------------------------------------
-  if (pathname === '/api/webhooks/dodo') {
-    if (method !== 'POST') {
-      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
-    }
-    if (!billingConfig.dodoWebhookKey) {
-      return jsonResponse(
-        { error: 'Dodo webhook secret is not configured.', code: 'WEBHOOK_NOT_CONFIGURED' },
-        503
-      );
-    }
-    const rawRes = await readBoundedTextBody(request);
-    if (!rawRes.ok) return rawRes.response;
 
-    const webhookId = request.headers.get('webhook-id') || '';
-    const webhookTimestamp = request.headers.get('webhook-timestamp') || '';
-    const webhookSignature = request.headers.get('webhook-signature') || '';
-
-    const validSig = await verifyDodoWebhookSignature({
-      rawBody: rawRes.rawText,
-      webhookId,
-      webhookTimestamp,
-      webhookSignature,
-      secret: billingConfig.dodoWebhookKey,
-    });
-    if (!validSig) {
-      return jsonResponse({ error: 'Invalid Dodo webhook signature.', code: 'INVALID_SIGNATURE' }, 401);
-    }
-
-    let payload: Record<string, unknown>;
-    try {
-      payload = JSON.parse(rawRes.rawText) as Record<string, unknown>;
-    } catch {
-      return jsonResponse({ error: 'Invalid JSON webhook body.' }, 400);
-    }
-
-    const entitlement = parseDodoWebhookEvent(payload, billingConfig);
-    if (entitlement) {
-      await saveStoredEntitlement(entitlement, context.billingKv);
-    }
-
-    return jsonResponse({ received: true, updated: Boolean(entitlement) });
-  }
 
   // -------------------------------------------------------------------------
   // POST /api/webhooks/lemonsqueezy — Lemon Squeezy HMAC X-Signature Verified
@@ -434,6 +494,24 @@ export async function handleApiRequest(
     const entitlement = parseLemonSqueezyWebhookEvent(payload, billingConfig);
     if (entitlement) {
       await saveStoredEntitlement(entitlement, context.billingKv);
+      if (resendConfigured && entitlement.email && entitlement.status === 'active' && entitlement.planId !== 'free') {
+        try {
+          const emailPayload = buildPlanActivatedEmailPayload({
+            recipientEmail: entitlement.email,
+            planId: entitlement.planId,
+            billingCycle: entitlement.billingCycle,
+            providerLabel: 'Lemon Squeezy',
+            appUrl: emailConfig.appUrl,
+          });
+          await sendResendEmail({
+            config: emailConfig,
+            ...emailPayload,
+            fetchFn: context.fetchFn,
+          });
+        } catch {
+          // Non-fatal: webhook acknowledgement must still succeed
+        }
+      }
     }
 
     return jsonResponse({ received: true, updated: Boolean(entitlement) });
@@ -474,6 +552,11 @@ export async function handleApiRequest(
       geminiConfigured,
       nvidiaConfigured,
       billingProviders,
+      emailProvider: {
+        provider: 'resend',
+        configured: resendConfigured,
+        fromEmail: emailConfig.resendFromEmail,
+      },
       model: GEMINI_MODEL,
       grounding: 'google_search',
       engines: [
@@ -508,16 +591,22 @@ export async function handleApiRequest(
     const authResult = await authenticateRequest(request, context);
     if (!authResult.ok) return authResult.response;
 
-    const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
+    const entitlement = await ensureUserEntitlementIndexed({
+      uid: authResult.user.uid,
+      email: authResult.user.email,
+      kv: context.billingKv,
+    });
     const used = await getAuthoritativeUsageCount({
       uid: authResult.user.uid,
       idToken: authResult.idToken,
       context,
     });
     const limit = getMonthlyCheckLimit(entitlement.planId);
+    const admin = await isCallerAdmin(authResult.user, authResult.idToken, context);
 
     return jsonResponse({
       ok: true,
+      isAdmin: admin,
       entitlement,
       usage: {
         used,
@@ -526,6 +615,753 @@ export async function handleApiRequest(
       },
       providers: billingProviders,
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // GET /api/admin/overview — Founder Admin Directory, Usage & System Health
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/overview') {
+    if (method !== 'GET') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'GET' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    await ensureUserEntitlementIndexed({
+      uid: adminAuth.user.uid,
+      email: adminAuth.user.email,
+      kv: context.billingKv,
+    });
+
+    const records = await listAllStoredEntitlements(context.billingKv);
+    const accounts = await Promise.all(
+      records.map(async (rec) => {
+        const usageUsed = await getMonthlyUsageCount(rec.uid, context.billingKv);
+        const usageLimit = getMonthlyCheckLimit(rec.planId);
+        return {
+          ...rec,
+          usageUsed,
+          usageLimit,
+        };
+      })
+    );
+
+    const summary = {
+      totalAccounts: accounts.length,
+      paidAccounts: accounts.filter((a) => a.planId !== 'free' && a.status === 'active').length,
+      freeAccounts: accounts.filter((a) => a.planId === 'free').length,
+      starterAccounts: accounts.filter((a) => a.planId === 'starter').length,
+      growthAccounts: accounts.filter((a) => a.planId === 'growth').length,
+      agencyAccounts: accounts.filter((a) => a.planId === 'agency').length,
+      estimatedMrrUsd: accounts.reduce((sum, a) => {
+        if (a.planId === 'free' || a.status !== 'active') return sum;
+        const base = PLAN_MONTHLY_PRICE_USD[a.planId] ?? 0;
+        return sum + (a.billingCycle === 'annual' ? Math.round(base * 0.85) : base);
+      }, 0),
+      totalMonthlyChecksUsed: accounts.reduce((sum, a) => sum + a.usageUsed, 0),
+    };
+
+    return jsonResponse({
+      ok: true,
+      adminEmail: adminAuth.user.email,
+      runtime: context.runtime ?? 'node-express',
+      billingProviders,
+      emailProvider: {
+        provider: 'resend',
+        configured: resendConfigured,
+        fromEmail: emailConfig.resendFromEmail,
+      },
+      engines: [
+        {
+          id: 'gemini',
+          label: 'Gemini (Web)',
+          configured: geminiConfigured,
+          webGrounded: true,
+        },
+        ...(['nemotron', 'minimax', 'deepseek'] as const).map((engId) => ({
+          id: engId,
+          label: NVIDIA_NIM_ENGINES[engId].label,
+          configured: nvidiaConfigured,
+          webGrounded: false,
+        })),
+      ],
+      summary,
+      accounts,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/auth/otp/send — Send 6-Digit Login OTP via Resend
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/auth/otp/send') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    if (!resendConfigured) {
+      return jsonResponse({
+        ok: true,
+        required: false,
+        sent: false,
+        configured: false,
+        maskedEmail: maskEmailAddress(authResult.user.email),
+      });
+    }
+
+    const challenge = await createOtpChallengeForUser({
+      uid: authResult.user.uid,
+      email: authResult.user.email,
+      kv: context.billingKv,
+    });
+    if (!challenge.ok) {
+      return jsonResponse(
+        {
+          error: `Please wait ${challenge.retryAfterSeconds}s before requesting another login code.`,
+          code: challenge.code,
+          retryAfterSeconds: challenge.retryAfterSeconds,
+        },
+        429,
+        { 'Retry-After': String(challenge.retryAfterSeconds) }
+      );
+    }
+
+    try {
+      const otpEmail = buildOtpEmailPayload({
+        recipientEmail: authResult.user.email,
+        code: challenge.code,
+        expiresMinutes: Math.round(challenge.expiresInSeconds / 60),
+      });
+      await sendResendEmail({
+        config: emailConfig,
+        ...otpEmail,
+        fetchFn: context.fetchFn,
+      });
+
+      return jsonResponse({
+        ok: true,
+        required: true,
+        sent: true,
+        configured: true,
+        expiresInSeconds: challenge.expiresInSeconds,
+        maskedEmail: maskEmailAddress(authResult.user.email),
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to send login OTP email.',
+          code: 'RESEND_SEND_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/auth/otp/verify — Verify 6-Digit Login OTP
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/auth/otp/verify') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+
+    const submittedCode = cleanString(parsed.body.code, 12);
+    const verified = await verifyOtpChallengeForUser({
+      uid: authResult.user.uid,
+      submittedCode,
+      kv: context.billingKv,
+    });
+
+    if (!verified.ok) {
+      return jsonResponse(
+        {
+          error: verified.message,
+          code: verified.code,
+          remainingAttempts: verified.remainingAttempts,
+        },
+        400
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      verified: true,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/emails/welcome — Idempotent Welcome Email via Resend
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/emails/welcome') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    if (!resendConfigured) {
+      return jsonResponse({ ok: true, sent: false, configured: false });
+    }
+
+    const alreadySent = await hasWelcomeEmailBeenSent(authResult.user.uid, context.billingKv);
+    if (alreadySent) {
+      return jsonResponse({ ok: true, sent: false, alreadySent: true, configured: true });
+    }
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const workspaceName = cleanString(parsed.body.workspaceName, 100);
+    const userName = cleanString(parsed.body.name, 100) || authResult.user.name;
+
+    try {
+      const payload = buildWelcomeEmailPayload({
+        recipientEmail: authResult.user.email,
+        userName,
+        workspaceName,
+        appUrl: emailConfig.appUrl,
+      });
+      const sent = await sendResendEmail({
+        config: emailConfig,
+        ...payload,
+        fetchFn: context.fetchFn,
+      });
+      await markWelcomeEmailSent(authResult.user.uid, context.billingKv);
+      return jsonResponse({ ok: true, sent: true, configured: true, messageId: sent.id });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to send welcome email.',
+          code: 'RESEND_SEND_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // GET / POST /api/emails/preferences — Saved Digest & Schedule Preferences
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/emails/preferences') {
+    if (method !== 'GET' && method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'GET, POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    if (method === 'GET') {
+      const preferences = await getNotificationPreferences(authResult.user.uid, context.billingKv);
+      return jsonResponse({
+        ok: true,
+        configured: resendConfigured,
+        preferences: {
+          ...preferences,
+          timezone: normalizeMonitoringTimezone(preferences.timezone),
+        },
+        timezoneOptions: MONITORING_TIMEZONE_OPTIONS,
+      });
+    }
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const current = await getNotificationPreferences(authResult.user.uid, context.billingKv);
+    const nextDigest =
+      typeof parsed.body.dailyDigest === 'boolean'
+        ? parsed.body.dailyDigest
+        : typeof parsed.body.weeklyDigest === 'boolean'
+        ? parsed.body.weeklyDigest
+        : current.weeklyDigest;
+    const nextTimezone =
+      typeof parsed.body.timezone === 'string'
+        ? normalizeMonitoringTimezone(parsed.body.timezone)
+        : normalizeMonitoringTimezone(current.timezone);
+
+    const updated = await saveNotificationPreferences(
+      {
+        uid: authResult.user.uid,
+        weeklyDigest: nextDigest,
+        displacementAlerts:
+          typeof parsed.body.displacementAlerts === 'boolean'
+            ? parsed.body.displacementAlerts
+            : current.displacementAlerts,
+        newCitations:
+          typeof parsed.body.newCitations === 'boolean'
+            ? parsed.body.newCitations
+            : current.newCitations,
+        productUpdates:
+          typeof parsed.body.productUpdates === 'boolean'
+            ? parsed.body.productUpdates
+            : current.productUpdates,
+        timezone: nextTimezone,
+        updatedAt: new Date().toISOString(),
+      },
+      context.billingKv
+    );
+
+    const existingSchedule = await getWorkspaceSchedule(authResult.user.uid, context.billingKv);
+    if (existingSchedule) {
+      await saveWorkspaceSchedule(
+        {
+          ...existingSchedule,
+          timezone: nextTimezone,
+          updatedAt: new Date().toISOString(),
+        },
+        context.billingKv
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      configured: resendConfigured,
+      preferences: updated,
+      timezoneOptions: MONITORING_TIMEZONE_OPTIONS,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // GET /api/schedule/status & POST /api/schedule/workspace — Daily Midnight Cron Sync
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/schedule/status') {
+    if (method !== 'GET') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'GET' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const [entitlement, prefs, schedule, latestSummary, recentRuns] = await Promise.all([
+      getStoredEntitlement(authResult.user.uid, context.billingKv),
+      getNotificationPreferences(authResult.user.uid, context.billingKv),
+      getWorkspaceSchedule(authResult.user.uid, context.billingKv),
+      getLatestDailyRunSummary(authResult.user.uid, context.billingKv),
+      getLatestAutomatedRuns(authResult.user.uid, context.billingKv),
+    ]);
+
+    const timezone = normalizeMonitoringTimezone(prefs.timezone || schedule?.timezone);
+    const now = new Date();
+    const automatedEnabled = entitlement.planId !== 'free' && entitlement.status === 'active';
+
+    return jsonResponse({
+      ok: true,
+      automatedEnabled,
+      planId: entitlement.planId,
+      cadence: automatedEnabled ? 'daily' : 'manual',
+      runTimeLabel: '12:00 AM local midnight',
+      timezone,
+      cronExpression: DEFAULT_CRON_EXPRESSION,
+      nextRunAt: automatedEnabled ? getNextMidnightRunIso(now, timezone) : null,
+      activePromptCount: schedule?.activePrompts.length ?? 0,
+      latestSummary,
+      recentRuns: recentRuns.slice(0, 12),
+      timezoneOptions: MONITORING_TIMEZONE_OPTIONS,
+    });
+  }
+
+  if (pathname === '/api/schedule/workspace') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+
+    const brandName = cleanString(body.brandName, 80);
+    const domain = normalizeDomain(body.domain);
+    if (brandName.length < 2 || !DOMAIN_REGEX.test(domain)) {
+      return jsonResponse(
+        { error: 'Valid brandName and domain are required to sync monitoring schedule.' },
+        400
+      );
+    }
+
+    const prefs = await getNotificationPreferences(authResult.user.uid, context.billingKv);
+    const timezone = normalizeMonitoringTimezone(
+      typeof body.timezone === 'string' ? body.timezone : prefs.timezone
+    );
+
+    const competitors = (Array.isArray(body.competitors) ? body.competitors : [])
+      .filter((c: unknown): c is string => typeof c === 'string')
+      .map((c: string) => c.trim().slice(0, 60))
+      .filter((c: string) => c.length >= 2)
+      .slice(0, 15);
+
+    const rawPrompts = Array.isArray(body.activePrompts) ? body.activePrompts : [];
+    const activePrompts = rawPrompts
+      .slice(0, 300)
+      .map((item: unknown, idx: number) => {
+        if (!item || typeof item !== 'object') return null;
+        const obj = item as Record<string, unknown>;
+        const promptText = cleanString(obj.prompt, 240);
+        if (promptText.length < 6) return null;
+        return {
+          id: cleanString(obj.id, 64) || `p-${idx + 1}`,
+          prompt: promptText,
+          preferredEngine: cleanString(obj.preferredEngine, 24) || undefined,
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+
+    const saved = await saveWorkspaceSchedule(
+      {
+        uid: authResult.user.uid,
+        email: authResult.user.email,
+        brandName,
+        domain,
+        competitors,
+        activePrompts,
+        timezone,
+        runHourLocal: 0,
+        updatedAt: new Date().toISOString(),
+      },
+      context.billingKv
+    );
+
+    return jsonResponse({
+      ok: true,
+      schedule: {
+        brandName: saved.brandName,
+        domain: saved.domain,
+        timezone: saved.timezone,
+        activePromptCount: saved.activePrompts.length,
+        nextRunAt: getNextMidnightRunIso(new Date(), saved.timezone),
+      },
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/emails/digest — Send Visibility Update Digest via Resend
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/emails/digest') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    if (!resendConfigured) {
+      return jsonResponse(
+        {
+          error: 'Resend email delivery is not configured on this server yet (RESEND_API_KEY missing).',
+          code: 'EMAIL_NOT_CONFIGURED',
+        },
+        503
+      );
+    }
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    const brandName = cleanString(body.brandName, 80) || 'RankSignal';
+    const domain = normalizeDomain(body.domain) || 'ranksignal.io';
+    const visibilityScore = Math.max(0, Math.min(100, Number(body.visibilityScore ?? 78)));
+    const mentionRate = Math.max(0, Math.min(100, Number(body.mentionRate ?? 38)));
+    const shareOfVoice = Math.max(0, Math.min(100, Number(body.shareOfVoice ?? 41.6)));
+    const topCompetitor = cleanString(body.topCompetitor, 60) || 'Category leaders';
+
+    try {
+      const emailPayload = buildVisibilityDigestEmailPayload({
+        recipientEmail: authResult.user.email,
+        brandName,
+        domain,
+        visibilityScore,
+        mentionRate,
+        shareOfVoice,
+        topCompetitor,
+        appUrl: emailConfig.appUrl,
+      });
+      const sent = await sendResendEmail({
+        config: emailConfig,
+        ...emailPayload,
+        fetchFn: context.fetchFn,
+      });
+      return jsonResponse({
+        ok: true,
+        sent: true,
+        messageId: sent.id,
+        recipient: maskEmailAddress(authResult.user.email),
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to send visibility digest email.',
+          code: 'RESEND_SEND_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/admin/emails/send-update — Admin-Initiated Customer/Product Update
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/emails/send-update') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    if (!resendConfigured) {
+      return jsonResponse(
+        {
+          error: 'Configure RESEND_API_KEY in server secrets before sending update emails.',
+          code: 'EMAIL_NOT_CONFIGURED',
+        },
+        503
+      );
+    }
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const recipientEmail = cleanString(parsed.body.toEmail, 254).toLowerCase();
+    const subject = cleanString(parsed.body.subject, 140);
+    const message = cleanString(parsed.body.message, 4000);
+
+    if (!EMAIL_REGEX.test(recipientEmail)) {
+      return jsonResponse({ error: 'Provide a valid recipient email address.' }, 400);
+    }
+    if (subject.length < 3 || message.length < 8) {
+      return jsonResponse(
+        { error: 'Provide both an email subject and update message body.' },
+        400
+      );
+    }
+
+    try {
+      const payload = buildAdminUpdateEmailPayload({
+        recipientEmail,
+        subject,
+        message,
+        appUrl: emailConfig.appUrl,
+      });
+      const sent = await sendResendEmail({
+        config: emailConfig,
+        ...payload,
+        fetchFn: context.fetchFn,
+      });
+      return jsonResponse({ ok: true, sent: true, messageId: sent.id, toEmail: recipientEmail });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to deliver update email.',
+          code: 'RESEND_SEND_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // GET /api/admin/emails/previews — Preview All 5 Transactional Templates
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/emails/previews') {
+    if (method !== 'GET') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'GET' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    const templates = buildAllSampleEmails({
+      recipientEmail: adminAuth.user.email,
+      appUrl: emailConfig.appUrl,
+    });
+
+    return jsonResponse({
+      ok: true,
+      configured: resendConfigured,
+      fromEmail: emailConfig.resendFromEmail,
+      recipientEmail: adminAuth.user.email,
+      templates,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/admin/emails/send-test-all — Send All 5 Sample Emails via Resend
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/emails/send-test-all') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    if (!resendConfigured) {
+      return jsonResponse(
+        {
+          error:
+            'Add RESEND_API_KEY to your server secrets first (no custom domain needed—onboarding@resend.dev works automatically).',
+          code: 'EMAIL_NOT_CONFIGURED',
+        },
+        503
+      );
+    }
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const requestedEmail = cleanString(parsed.body.toEmail, 254).toLowerCase();
+    const toEmail = requestedEmail || adminAuth.user.email.toLowerCase();
+    if (!EMAIL_REGEX.test(toEmail)) {
+      return jsonResponse({ error: 'Provide a valid recipient email address.' }, 400);
+    }
+
+    const samples = buildAllSampleEmails({
+      recipientEmail: toEmail,
+      appUrl: emailConfig.appUrl,
+    });
+
+    try {
+      const results = [];
+      for (const item of samples) {
+        const sent = await sendResendEmail({
+          config: emailConfig,
+          to: toEmail,
+          subject: `[Sample] ${item.subject}`,
+          html: item.html,
+          text: item.text,
+          fetchFn: context.fetchFn,
+        });
+        results.push({ id: item.id, messageId: sent.id });
+      }
+      return jsonResponse({
+        ok: true,
+        sentCount: results.length,
+        toEmail,
+        fromEmail: emailConfig.resendFromEmail,
+        results,
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to send sample emails.',
+          code: 'RESEND_SEND_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/admin/cron/run — Manually Trigger Daily Monitoring Batch (Admin)
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/cron/run') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const force = Boolean(parsed.body.force);
+    const targetUid = cleanString(parsed.body.uid, 128) || undefined;
+
+    const report = await runDailyScheduledBatch({
+      force,
+      targetUid,
+      kv: context.billingKv,
+      geminiApiKey: resolvedGeminiKey,
+      nvidiaApiKey: resolvedNvidiaKey,
+      nvidiaModelOverrides: context.nvidiaModelOverrides,
+      emailConfig,
+      fetchFn: context.fetchFn,
+    });
+
+    return jsonResponse({
+      ok: true,
+      report,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/admin/entitlement — Grant or Update Customer Plan Tier
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/entitlement') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+
+    const targetUid = cleanString(body.uid, 128);
+    if (!FIRESTORE_ID_REGEX.test(targetUid)) {
+      return jsonResponse({ error: 'Provide a valid Firebase user UID.' }, 400);
+    }
+
+    const rawPlan = cleanString(body.planId, 20);
+    if (!['free', 'starter', 'growth', 'agency'].includes(rawPlan)) {
+      return jsonResponse(
+        { error: 'Select a valid plan tier (free, starter, growth, or agency).' },
+        400
+      );
+    }
+    const planId = normalizePlanTier(rawPlan);
+    const billingCycle = normalizeBillingCycle(body.billingCycle);
+    const rawEmail = cleanString(body.email, 254).toLowerCase();
+    if (rawEmail && !EMAIL_REGEX.test(rawEmail)) {
+      return jsonResponse({ error: 'Provide a valid customer email address.' }, 400);
+    }
+
+    const existing = await getStoredEntitlement(targetUid, context.billingKv);
+    const allowedStatuses = new Set(['free', 'active', 'on_hold', 'cancelled', 'expired']);
+    const requestedStatus = cleanString(body.status, 20);
+    const resolvedStatus: BillingEntitlementRecord['status'] =
+      planId === 'free'
+        ? requestedStatus === 'cancelled' || requestedStatus === 'expired'
+          ? requestedStatus
+          : 'free'
+        : allowedStatuses.has(requestedStatus) && requestedStatus !== 'free'
+        ? (requestedStatus as BillingEntitlementRecord['status'])
+        : 'active';
+
+    const updated: BillingEntitlementRecord = {
+      ...existing,
+      uid: targetUid,
+      email: rawEmail || existing.email,
+      planId,
+      billingCycle,
+      status: resolvedStatus,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await saveStoredEntitlement(updated, context.billingKv);
+
+    return jsonResponse({
+      ok: true,
+      entitlement: updated,
+      usageLimit: getMonthlyCheckLimit(planId),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/admin/usage/reset — Reset a Customer's Current Month Check Quota
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/admin/usage/reset') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const adminAuth = await authorizeAdminRequest(request, context);
+    if (!adminAuth.ok) return adminAuth.response;
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const targetUid = cleanString(parsed.body.uid, 128);
+    if (!FIRESTORE_ID_REGEX.test(targetUid)) {
+      return jsonResponse({ error: 'Provide a valid Firebase user UID.' }, 400);
+    }
+
+    const used = await resetMonthlyUsageCount(targetUid, context.billingKv);
+    return jsonResponse({ ok: true, uid: targetUid, used });
   }
 
   // -------------------------------------------------------------------------
@@ -542,8 +1378,7 @@ export async function handleApiRequest(
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
 
-    const provider: BillingProviderId =
-      body.provider === 'lemon_squeezy' ? 'lemon_squeezy' : 'dodo';
+    const provider: BillingProviderId = 'lemon_squeezy';
     if (!isPaidPlanId(body.planId)) {
       return jsonResponse(
         { error: 'Select a valid paid plan (starter, growth, or agency).' },
@@ -557,16 +1392,11 @@ export async function handleApiRequest(
       `billing=success&provider=${provider}`
     );
 
-    if (!billingProviders[provider].configured) {
-      const hint =
-        provider === 'dodo'
-          ? 'Configure DODO_PAYMENTS_API_KEY, DODO_PAYMENTS_WEBHOOK_KEY, and DODO_PRODUCT_* environment variables.'
-          : 'Configure LEMONSQUEEZY_API_KEY, LEMONSQUEEZY_STORE_ID, LEMONSQUEEZY_WEBHOOK_SECRET, and LEMONSQUEEZY_VARIANT_* environment variables.';
+    if (!billingProviders.lemon_squeezy.configured) {
       return jsonResponse(
         {
-          error: `${
-            provider === 'dodo' ? 'Dodo Payments' : 'Lemon Squeezy'
-          } checkout is not configured on this server yet. ${hint}`,
+          error:
+            'Lemon Squeezy checkout is not configured on this server yet. Configure LEMONSQUEEZY_API_KEY, LEMONSQUEEZY_STORE_ID, LEMONSQUEEZY_WEBHOOK_SECRET, and LEMONSQUEEZY_VARIANT_* environment variables.',
           code: 'BILLING_NOT_CONFIGURED',
           provider,
         },
@@ -575,28 +1405,16 @@ export async function handleApiRequest(
     }
 
     try {
-      const session =
-        provider === 'dodo'
-          ? await createDodoCheckoutSession({
-              config: billingConfig,
-              uid: authResult.user.uid,
-              email: authResult.user.email,
-              name: authResult.user.name || '',
-              planId: body.planId,
-              billingCycle,
-              returnUrl,
-              fetchFn: context.fetchFn,
-            })
-          : await createLemonSqueezyCheckoutSession({
-              config: billingConfig,
-              uid: authResult.user.uid,
-              email: authResult.user.email,
-              name: authResult.user.name || '',
-              planId: body.planId,
-              billingCycle,
-              returnUrl,
-              fetchFn: context.fetchFn,
-            });
+      const session = await createLemonSqueezyCheckoutSession({
+        config: billingConfig,
+        uid: authResult.user.uid,
+        email: authResult.user.email,
+        name: authResult.user.name || '',
+        planId: body.planId,
+        billingCycle,
+        returnUrl,
+        fetchFn: context.fetchFn,
+      });
 
       return jsonResponse({
         ok: true,
@@ -616,7 +1434,7 @@ export async function handleApiRequest(
   }
 
   // -------------------------------------------------------------------------
-  // POST /api/billing/portal — Launch Dodo or Lemon Squeezy Customer Portal
+  // POST /api/billing/portal — Launch Lemon Squeezy Customer Portal
   // -------------------------------------------------------------------------
   if (pathname === '/api/billing/portal') {
     if (method !== 'POST') {
@@ -626,7 +1444,7 @@ export async function handleApiRequest(
     if (!authResult.ok) return authResult.response;
 
     const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
-    if (entitlement.planId === 'free' || !entitlement.provider) {
+    if (entitlement.planId === 'free' || !entitlement.subscriptionId) {
       return jsonResponse(
         { error: 'Upgrade to a paid plan before opening the customer billing portal.' },
         400
@@ -634,21 +1452,13 @@ export async function handleApiRequest(
     }
 
     try {
-      const portalUrl =
-        entitlement.provider === 'dodo'
-          ? await createDodoPortalSession({
-              config: billingConfig,
-              customerId: entitlement.customerId || '',
-              returnUrl: resolveSafeReturnUrl(url, billingConfig.appUrl, 'billing=portal'),
-              fetchFn: context.fetchFn,
-            })
-          : await fetchLemonSqueezyPortalUrl({
-              config: billingConfig,
-              subscriptionId: entitlement.subscriptionId || '',
-              fetchFn: context.fetchFn,
-            });
+      const portalUrl = await fetchLemonSqueezyPortalUrl({
+        config: billingConfig,
+        subscriptionId: entitlement.subscriptionId,
+        fetchFn: context.fetchFn,
+      });
 
-      return jsonResponse({ ok: true, provider: entitlement.provider, portalUrl });
+      return jsonResponse({ ok: true, provider: 'lemon_squeezy', portalUrl });
     } catch (err) {
       return jsonResponse(
         {
@@ -692,7 +1502,7 @@ export async function handleApiRequest(
       return jsonResponse(
         {
           error:
-            'Web-grounded Gemini Search requires a Starter plan or higher. On the Free plan, use NVIDIA Nemotron, MiniMax, or DeepSeek R1.',
+            'Web-grounded Gemini Search requires a Starter plan or higher. On the Free plan, use Nemotron, MiniMax, or DeepSeek R1.',
           code: 'PLAN_UPGRADE_REQUIRED',
         },
         403

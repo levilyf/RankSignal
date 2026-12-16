@@ -4,11 +4,16 @@ import { AuthRoute } from '../data/rankSignalModel';
 import { RankSignalLogoMark } from './BrandMarks';
 
 interface MarketingHeaderProps {
+  isSignedIn?: boolean;
   onEnterApp: () => void;
   onOpenAuth: (route: AuthRoute) => void;
 }
 
-export function MarketingHeader({ onEnterApp, onOpenAuth }: MarketingHeaderProps) {
+export function MarketingHeader({
+  isSignedIn = false,
+  onEnterApp,
+  onOpenAuth,
+}: MarketingHeaderProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   return (
@@ -63,27 +68,43 @@ export function MarketingHeader({ onEnterApp, onOpenAuth }: MarketingHeaderProps
           </button>
         </nav>
 
-        {/* Zone 3: Log in + Single Primary Sign up CTA */}
+        {/* Zone 3: Auth / Workspace Actions */}
         <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => onOpenAuth('login')}
-            className="hidden sm:inline-flex px-2.5 py-2 text-sm font-semibold text-[#374151] hover:text-[#0D1520] transition-colors whitespace-nowrap cursor-pointer"
-          >
-            Log in
-          </button>
+          {isSignedIn ? (
+            <button
+              type="button"
+              onClick={onEnterApp}
+              className="group inline-flex items-center gap-1.5 px-4 sm:px-5 py-2.5 text-xs sm:text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] rounded-xl transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FF5A0A]"
+            >
+              <span>Open workspace</span>
+              <ArrowRight
+                className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5"
+                aria-hidden="true"
+              />
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('login')}
+                className="hidden sm:inline-flex px-2.5 py-2 text-sm font-semibold text-[#374151] hover:text-[#0D1520] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                Log in
+              </button>
 
-          <button
-            type="button"
-            onClick={() => onOpenAuth('signup')}
-            className="group inline-flex items-center gap-1.5 px-4 sm:px-5 py-2.5 text-xs sm:text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] rounded-xl transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FF5A0A]"
-          >
-            <span>Sign up</span>
-            <ArrowRight
-              className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5"
-              aria-hidden="true"
-            />
-          </button>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('signup')}
+                className="group inline-flex items-center gap-1.5 px-4 sm:px-5 py-2.5 text-xs sm:text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] rounded-xl transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FF5A0A]"
+              >
+                <span>Sign up</span>
+                <ArrowRight
+                  className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5"
+                  aria-hidden="true"
+                />
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -138,18 +159,20 @@ export function MarketingHeader({ onEnterApp, onOpenAuth }: MarketingHeaderProps
             }}
             className="px-3.5 py-2.5 text-sm font-semibold text-[#D94A08] bg-[#FCEEE2] rounded-xl text-left cursor-pointer"
           >
-            Open Live Demo Dashboard
+            {isSignedIn ? 'Open Workspace Dashboard' : 'Open Live Demo Dashboard'}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMobileOpen(false);
-              onOpenAuth('login');
-            }}
-            className="px-3.5 py-2.5 text-sm font-semibold text-[#0D1520] hover:bg-[#FAF5EF] rounded-xl text-left cursor-pointer"
-          >
-            Log in
-          </button>
+          {!isSignedIn && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false);
+                onOpenAuth('login');
+              }}
+              className="px-3.5 py-2.5 text-sm font-semibold text-[#0D1520] hover:bg-[#FAF5EF] rounded-xl text-left cursor-pointer"
+            >
+              Log in
+            </button>
+          )}
         </nav>
       )}
     </header>
