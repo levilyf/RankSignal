@@ -332,9 +332,9 @@ export function OverviewView({
                 {liveRuns.slice(0, 3).map((run) => (
                   <div key={run.id} className="py-3 first:pt-0">
                     <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B7280]">
-                      <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800 capitalize">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                        Live Gemini
+                        Live {run.engine}
                       </span>
                       <span className="inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" aria-hidden="true" />

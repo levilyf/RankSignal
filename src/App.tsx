@@ -1,5 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, User } from 'firebase/auth';
+import { AppShell } from './components/AppShell';
+import { AuthView } from './components/AuthView';
+import { CompetitorsView } from './components/CompetitorsView';
+import { FreeAuditModal } from './components/FreeAuditModal';
+import { HomeView } from './components/HomeView';
+import { OverviewView } from './components/OverviewView';
+import { PromptsView } from './components/PromptsView';
+import { ReportsView } from './components/ReportsView';
+import { SettingsTab, SettingsView } from './components/SettingsView';
+import { SourcesView } from './components/SourcesView';
+import { VisibilityView } from './components/VisibilityView';
 import {
   AppSection,
   AuthRoute,
@@ -9,8 +20,10 @@ import {
   INITIAL_PROMPTS,
   INITIAL_TEAM_MEMBERS,
   INITIAL_WEBSITES,
+  LIVE_ENGINE_OPTIONS,
   LiveAiEngineId,
   PRICING_PLANS,
+  PricingPlan,
   PromptCategory,
   SimulatedAiAnswer,
   TeamMember,
@@ -18,8 +31,25 @@ import {
   TrackedWebsite,
   WorkspaceUser,
 } from './data/rankSignalModel';
-import { LiveAuditResponse, runLiveVisibilityCheck } from './lib/apiClient';
-import { auth, googleProvider, signOutSafely } from './lib/firebase';
+import {
+  type BillingProviderId,
+  type BillingStatusResponse,
+  createBillingCheckout,
+  fetchBillingStatus,
+  type LiveAuditResponse,
+  openBillingPortal,
+  runLiveVisibilityCheck,
+} from './lib/apiClient';
+import {
+  auth,
+  createUserWithEmailAndPassword,
+  googleProvider,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signOutSafely,
+  updateProfile,
+} from './lib/firebase';
 import {
   createCompetitorInCloud,
   createMonitoringRunInCloud,
@@ -29,80 +59,13 @@ import {
   deletePromptInCloud,
   deleteTeamMemberInCloud,
   deleteWebsiteInCloud,
-  LiveMonitoringRunRecord,
+  type LiveMonitoringRunRecord,
   loadOrBootstrapUserWorkspace,
   updatePromptStatusInCloud,
   updateUserWorkspaceInCloud,
 } from './lib/workspaceRepository';
-import { MarketingHeader } from './components/MarketingHeader';
-import { HomeView } from './components/HomeView';
-import { SiteFooter } from './components/SiteFooter';
-import { FreeAuditModal } from './components/FreeAuditModal';
-import { AuthView } from './components/AuthView';
-import { AppShell } from './components/AppShell';
-import { OverviewView } from './components/OverviewView';
-import { VisibilityView } from './components/VisibilityView';
-import { PromptsView } from './components/PromptsView';
-import { CompetitorsView } from './components/CompetitorsView';
-import { SourcesView } from './components/SourcesView';
-import { ReportsView } from './components/ReportsView';
-import { SettingsView } from './components/SettingsView';
 
 type RootMode = 'marketing' | 'auth' | 'app';
-
-interface ParsedRoute {
-  mode: RootMode;
-  authRoute: AuthRoute;
-  section: AppSection;
-}
-
-const STORAGE_KEY = 'ranksignal_demo_workspace_v2';
-
-function parseRouteFromLocation(): ParsedRoute {
-  const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-
-  if (hash === 'login') {
-    return { mode: 'auth', authRoute: 'login', section: 'overview' };
-  }
-  if (hash === 'signup') {
-    return { mode: 'auth', authRoute: 'signup', section: 'overview' };
-  }
-  if (hash === 'forgot-password') {
-    return { mode: 'auth', authRoute: 'forgot-password', section: 'overview' };
-  }
-  if (hash === 'onboarding') {
-    return { mode: 'auth', authRoute: 'onboarding', section: 'overview' };
-  }
-
-  if (hash === 'app/visibility' || hash === 'visibility') {
-    return { mode: 'app', authRoute: 'login', section: 'visibility' };
-  }
-  if (hash === 'app/prompts' || hash === 'prompts') {
-    return { mode: 'app', authRoute: 'login', section: 'prompts' };
-  }
-  if (hash === 'app/competitors' || hash === 'competitors') {
-    return { mode: 'app', authRoute: 'login', section: 'competitors' };
-  }
-  if (hash === 'app/citations' || hash === 'app/sources' || hash === 'sources') {
-    return { mode: 'app', authRoute: 'login', section: 'citations' };
-  }
-  if (hash === 'app/reports' || hash === 'reports') {
-    return { mode: 'app', authRoute: 'login', section: 'reports' };
-  }
-  if (hash === 'app/settings' || hash === 'settings') {
-    return { mode: 'app', authRoute: 'login', section: 'settings' };
-  }
-  if (
-    hash === 'app' ||
-    hash === 'app/overview' ||
-    hash === 'app/dashboard' ||
-    hash === 'dashboard'
-  ) {
-    return { mode: 'app', authRoute: 'login', section: 'overview' };
-  }
-
-  return { mode: 'marketing', authRoute: 'login', section: 'overview' };
-}
 
 interface StoredWorkspaceState {
   user: WorkspaceUser;
@@ -113,33 +76,120 @@ interface StoredWorkspaceState {
   team: TeamMember[];
 }
 
+const STORAGE_KEY = 'ranksignal_workspace_v2';
+
+const VALID_SECTIONS: AppSection[] = [
+  'overview',
+  'visibility',
+  'prompts',
+  'competitors',
+  'citations',
+  'reports',
+  'settings',
+];
+
+function parseRouteFromLocation(): {
+  mode: RootMode;
+  authRoute: AuthRoute;
+  section: AppSection;
+} {
+  if (typeof window === 'undefined') {
+    return { mode: 'marketing', authRoute: 'login', section: 'overview' };
+  }
+  const hash = window.location.hash.replace(/^#/, '');
+  if (hash === '/login') return { mode: 'auth', authRoute: 'login', section: 'overview' };
+  if (hash === '/signup') return { mode: 'auth', authRoute: 'signup', section: 'overview' };
+  if (hash === '/forgot-password') {
+    return { mode: 'auth', authRoute: 'forgot-password', section: 'overview' };
+  }
+  if (hash === '/onboarding') {
+    return { mode: 'auth', authRoute: 'onboarding', section: 'overview' };
+  }
+  if (hash.startsWith('/app')) {
+    const seg = hash.replace(/^\/app\/?/, '').split('/')[0] as AppSection;
+    const section = VALID_SECTIONS.includes(seg) ? seg : 'overview';
+    return { mode: 'app', authRoute: 'login', section };
+  }
+  return { mode: 'marketing', authRoute: 'login', section: 'overview' };
+}
+
 function loadStoredWorkspace(): StoredWorkspaceState {
+  if (typeof window === 'undefined') {
+    return {
+      user: DEFAULT_USER,
+      websites: INITIAL_WEBSITES,
+      activeWebsiteId: INITIAL_WEBSITES[0].id,
+      prompts: INITIAL_PROMPTS,
+      extraCompetitors: [],
+      team: INITIAL_TEAM_MEMBERS,
+    };
+  }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<StoredWorkspaceState>;
-      if (parsed.websites && parsed.websites.length > 0 && parsed.user) {
-        return {
-          user: parsed.user,
-          websites: parsed.websites,
-          activeWebsiteId: parsed.activeWebsiteId ?? parsed.websites[0].id,
-          prompts: parsed.prompts ?? INITIAL_PROMPTS,
-          extraCompetitors: parsed.extraCompetitors ?? [],
-          team: parsed.team ?? INITIAL_TEAM_MEMBERS,
-        };
-      }
+    if (!raw) {
+      return {
+        user: DEFAULT_USER,
+        websites: INITIAL_WEBSITES,
+        activeWebsiteId: INITIAL_WEBSITES[0].id,
+        prompts: INITIAL_PROMPTS,
+        extraCompetitors: [],
+        team: INITIAL_TEAM_MEMBERS,
+      };
     }
+    const parsed = JSON.parse(raw) as Partial<StoredWorkspaceState>;
+    const websites =
+      Array.isArray(parsed.websites) && parsed.websites.length > 0
+        ? parsed.websites
+        : INITIAL_WEBSITES;
+    const activeWebsiteId =
+      parsed.activeWebsiteId && websites.some((w) => w.id === parsed.activeWebsiteId)
+        ? parsed.activeWebsiteId
+        : websites[0].id;
+    return {
+      user: parsed.user ? { ...DEFAULT_USER, ...parsed.user } : DEFAULT_USER,
+      websites,
+      activeWebsiteId,
+      prompts: Array.isArray(parsed.prompts) ? parsed.prompts : INITIAL_PROMPTS,
+      extraCompetitors: Array.isArray(parsed.extraCompetitors) ? parsed.extraCompetitors : [],
+      team: Array.isArray(parsed.team) ? parsed.team : INITIAL_TEAM_MEMBERS,
+    };
   } catch {
-    // Ignore storage read issues in restricted iframes
+    return {
+      user: DEFAULT_USER,
+      websites: INITIAL_WEBSITES,
+      activeWebsiteId: INITIAL_WEBSITES[0].id,
+      prompts: INITIAL_PROMPTS,
+      extraCompetitors: [],
+      team: INITIAL_TEAM_MEMBERS,
+    };
   }
-  return {
-    user: DEFAULT_USER,
-    websites: INITIAL_WEBSITES,
-    activeWebsiteId: INITIAL_WEBSITES[0].id,
-    prompts: INITIAL_PROMPTS,
-    extraCompetitors: [],
-    team: INITIAL_TEAM_MEMBERS,
-  };
+}
+
+function mapFirebaseAuthError(error: unknown, fallback: string): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : '';
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Incorrect email or password. Try again or reset your password.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Log in instead.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Use at least 8 characters.';
+    case 'auth/invalid-email':
+      return 'Enter a valid work email address.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a few minutes before trying again.';
+    case 'auth/operation-not-allowed':
+      return 'Email/Password sign-in is not yet enabled in Firebase Console → Authentication → Sign-in method. Enable it or use Continue with Google.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not yet authorized in Firebase Auth settings.';
+    default:
+      return fallback;
+  }
 }
 
 export default function App() {
@@ -149,12 +199,21 @@ export default function App() {
   const [mode, setMode] = useState<RootMode>(initialRoute.mode);
   const [authRoute, setAuthRoute] = useState<AuthRoute>(initialRoute.authRoute);
   const [appSection, setAppSection] = useState<AppSection>(initialRoute.section);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [fatalCloudError, setFatalCloudError] = useState<Error | null>(null);
+
+  const [billingStatus, setBillingStatus] = useState<BillingStatusResponse | null>(null);
+  const [billingBusyPlan, setBillingBusyPlan] = useState<PricingPlan['id'] | null>(null);
+  const [billingPortalLoading, setBillingPortalLoading] = useState(false);
+  const [billingError, setBillingError] = useState('');
+  const [billingReturnBanner, setBillingReturnBanner] = useState('');
 
   const pendingSignupFlowRef = useRef(false);
   const currentModeRef = useRef<RootMode>(mode);
@@ -184,13 +243,17 @@ export default function App() {
 
   const activeWebsite =
     websites.find((w) => w.id === activeWebsiteId) ?? websites[0] ?? INITIAL_WEBSITES[0];
+  const effectivePlanId = firebaseUser
+    ? billingStatus?.entitlement?.planId ?? user.planId
+    : user.planId;
   const activePlan =
-    PRICING_PLANS.find((p) => p.id === user.planId) ?? PRICING_PLANS[0];
+    PRICING_PLANS.find((p) => p.id === effectivePlanId) ?? PRICING_PLANS[0];
 
-  const enterApp = (section: AppSection = 'overview', sourceId?: string) => {
+  const enterApp = (section: AppSection = 'overview', sourceId?: string, nextSettingsTab?: SettingsTab) => {
     setMode('app');
     setAppSection(section);
     if (sourceId) setSelectedSourceId(sourceId);
+    if (nextSettingsTab) setSettingsTab(nextSettingsTab);
     window.history.pushState(null, '', `#/app/${section}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -209,7 +272,83 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Subscribe to Firebase Auth state and hydrate Firestore workspace when signed in
+  const refreshBillingStatus = useCallback(async () => {
+    if (!auth.currentUser || !auth.currentUser.emailVerified) return;
+    try {
+      const status = await fetchBillingStatus();
+      setBillingStatus(status);
+      setUser((prev) => ({
+        ...prev,
+        planId: status.entitlement.planId,
+      }));
+    } catch {
+      // Keep local workspace state if status check fails transiently
+    }
+  }, []);
+
+  const hydrateVerifiedUserWorkspace = useCallback(async (fbUser: User) => {
+    setFirebaseUser(fbUser);
+    setPendingVerificationEmail(null);
+    setCloudSyncing(true);
+    try {
+      const snapshot = await loadOrBootstrapUserWorkspace(fbUser);
+      setUser(snapshot.user);
+      setWebsites(snapshot.websites);
+      setActiveWebsiteId(snapshot.activeWebsiteId);
+      setPrompts(snapshot.prompts);
+      setExtraCompetitors(snapshot.extraCompetitors);
+      setTeam(snapshot.team);
+      setLiveRuns(snapshot.liveRuns);
+
+      // Sync authoritative billing entitlement & usage from backend
+      try {
+        const status = await fetchBillingStatus();
+        setBillingStatus(status);
+        setUser((prev) => ({
+          ...prev,
+          planId: status.entitlement.planId,
+        }));
+      } catch {
+        // Non-fatal if billing endpoint unavailable
+      }
+
+      if (currentModeRef.current === 'auth') {
+        if (snapshot.isNewAccount || pendingSignupFlowRef.current) {
+          pendingSignupFlowRef.current = false;
+          setAuthRoute('onboarding');
+          window.history.pushState(null, '', '#/onboarding');
+        } else {
+          setMode('app');
+          setAppSection('overview');
+          window.history.pushState(null, '', '#/app/overview');
+        }
+      }
+    } catch (err) {
+      setFatalCloudError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, []);
+
+  // Check URL parameters for return from Dodo Payments / Lemon Squeezy checkout
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const billingParam = params.get('billing');
+    if (billingParam === 'success' || billingParam === 'portal') {
+      const providerLabel =
+        params.get('provider') === 'lemon_squeezy' ? 'Lemon Squeezy' : 'Dodo Payments';
+      setBillingReturnBanner(
+        billingParam === 'success'
+          ? `Checkout completed via ${providerLabel}. Your subscription status is synced below once the webhook confirms payment.`
+          : 'Returned from customer billing portal.'
+      );
+      setSettingsTab('billing');
+      window.history.replaceState(null, '', `${window.location.pathname}#/app/settings`);
+    }
+  }, []);
+
+  // Subscribe to Firebase Auth state and hydrate Firestore workspace when verified
   useEffect(() => {
     let active = true;
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
@@ -217,49 +356,32 @@ export default function App() {
 
       if (!fbUser) {
         setFirebaseUser(null);
+        setBillingStatus(null);
+        setPendingVerificationEmail(null);
         setCloudSyncing(false);
         return;
       }
 
-      setFirebaseUser(fbUser);
-      setCloudSyncing(true);
-      try {
-        const snapshot = await loadOrBootstrapUserWorkspace(fbUser);
-        if (!active) return;
-        setUser(snapshot.user);
-        setWebsites(snapshot.websites);
-        setActiveWebsiteId(snapshot.activeWebsiteId);
-        setPrompts(snapshot.prompts);
-        setExtraCompetitors(snapshot.extraCompetitors);
-        setTeam(snapshot.team);
-        setLiveRuns(snapshot.liveRuns);
-
-        if (currentModeRef.current === 'auth') {
-          if (snapshot.isNewAccount || pendingSignupFlowRef.current) {
-            pendingSignupFlowRef.current = false;
-            setAuthRoute('onboarding');
-            window.history.pushState(null, '', '#/onboarding');
-          } else {
-            setMode('app');
-            setAppSection('overview');
-            window.history.pushState(null, '', '#/app/overview');
-          }
+      if (!fbUser.emailVerified) {
+        // Never hit Firestore before email_verified == true (rules enforce email_verified == true)
+        setFirebaseUser(null);
+        setPendingVerificationEmail(fbUser.email || 'your email');
+        if (currentModeRef.current !== 'auth') {
+          setMode('auth');
+          setAuthRoute('login');
         }
-      } catch (err) {
-        if (!active) return;
-        setFatalCloudError(err instanceof Error ? err : new Error(String(err)));
-      } finally {
-        if (active) {
-          setCloudSyncing(false);
-        }
+        setCloudSyncing(false);
+        return;
       }
+
+      await hydrateVerifiedUserWorkspace(fbUser);
     });
 
     return () => {
       active = false;
       unsubscribe();
     };
-  }, []);
+  }, [hydrateVerifiedUserWorkspace]);
 
   // Persist local demo workspace customizations when not signed in to Firebase
   useEffect(() => {
@@ -322,22 +444,115 @@ export default function App() {
         setAuthError('Google sign-in popup was closed before finishing.');
       } else if (code === 'auth/popup-blocked') {
         setAuthError('Popup blocked by your browser. Allow popups to sign in with Google.');
-      } else if (code === 'auth/unauthorized-domain') {
-        setAuthError(
-          'This preview domain is not yet authorized in Firebase Auth. Use Demo Workspace or add this domain in Firebase Console.'
-        );
       } else {
-        setAuthError('Unable to sign in with Google right now. Please try again.');
+        setAuthError(
+          mapFirebaseAuthError(
+            error,
+            'Unable to sign in with Google right now. Please try again.'
+          )
+        );
       }
     } finally {
       setGoogleLoading(false);
     }
   };
 
+  const handleEmailSignIn = async (email: string, password: string) => {
+    setAuthError('');
+    setAuthLoading(true);
+    pendingSignupFlowRef.current = false;
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email, password);
+      if (!cred.user.emailVerified) {
+        setPendingVerificationEmail(cred.user.email || email);
+      }
+    } catch (error) {
+      setAuthError(mapFirebaseAuthError(error, 'Unable to sign in. Please try again.'));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleEmailSignUp = async (name: string, email: string, password: string) => {
+    setAuthError('');
+    setAuthLoading(true);
+    pendingSignupFlowRef.current = true;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email, password);
+      await updateProfile(cred.user, { displayName: name });
+      await sendEmailVerification(cred.user);
+      setPendingVerificationEmail(cred.user.email || email);
+    } catch (error) {
+      pendingSignupFlowRef.current = false;
+      setAuthError(
+        mapFirebaseAuthError(error, 'Unable to create your account right now. Please try again.')
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSendPasswordReset = async (email: string) => {
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+    } catch (error) {
+      setAuthError(
+        mapFirebaseAuthError(error, 'Unable to send password reset email right now.')
+      );
+      throw error;
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    if (!auth.currentUser) return;
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await sendEmailVerification(auth.currentUser);
+    } catch (error) {
+      setAuthError(mapFirebaseAuthError(error, 'Unable to resend verification email right now.'));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleCheckVerification = async () => {
+    if (!auth.currentUser) return;
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await auth.currentUser.reload();
+      if (!auth.currentUser.emailVerified) {
+        setAuthError('Email is not verified yet. Open the link in your inbox, then click Continue.');
+        return;
+      }
+      await auth.currentUser.getIdToken(true);
+      await hydrateVerifiedUserWorkspace(auth.currentUser);
+    } catch (error) {
+      setAuthError(
+        mapFirebaseAuthError(error, 'Unable to verify email status right now. Try again.')
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleCancelVerification = async () => {
+    await signOutSafely();
+    setPendingVerificationEmail(null);
+    setAuthError('');
+    openAuth('login');
+  };
+
   const handleSignOut = async () => {
     if (firebaseUser || auth.currentUser) {
       await signOutSafely();
       setFirebaseUser(null);
+      setBillingStatus(null);
       setLiveRuns([]);
       const localStore = loadStoredWorkspace();
       setUser(localStore.user);
@@ -365,17 +580,63 @@ export default function App() {
   };
 
   const handleUpdateUser = (patch: Partial<WorkspaceUser>) => {
-    setUser((prev) => ({ ...prev, ...patch }));
-    if (firebaseUser) {
-      runCloudMutation(() =>
-        updateUserWorkspaceInCloud(firebaseUser.uid, {
+    // Cloud planId changes happen exclusively through Dodo / Lemon Squeezy checkout + webhook
+    const safePatch = firebaseUser
+      ? {
           name: patch.name,
           role: patch.role,
           workspaceName: patch.workspaceName,
-          planId: patch.planId,
           billingCycle: patch.billingCycle,
+        }
+      : patch;
+
+    setUser((prev) => ({ ...prev, ...safePatch }));
+    if (firebaseUser) {
+      runCloudMutation(() =>
+        updateUserWorkspaceInCloud(firebaseUser.uid, {
+          name: safePatch.name,
+          role: safePatch.role,
+          workspaceName: safePatch.workspaceName,
+          billingCycle: safePatch.billingCycle,
         })
       );
+    }
+  };
+
+  const handleStartCheckout = async (
+    provider: BillingProviderId,
+    planId: Exclude<PricingPlan['id'], 'free'>
+  ) => {
+    setBillingError('');
+    setBillingBusyPlan(planId);
+    try {
+      const res = await createBillingCheckout({
+        provider,
+        planId,
+        billingCycle: user.billingCycle,
+      });
+      window.location.assign(res.checkoutUrl);
+    } catch (err) {
+      setBillingError(
+        err instanceof Error ? err.message : 'Unable to start checkout session.'
+      );
+    } finally {
+      setBillingBusyPlan(null);
+    }
+  };
+
+  const handleOpenBillingPortal = async () => {
+    setBillingError('');
+    setBillingPortalLoading(true);
+    try {
+      const res = await openBillingPortal();
+      window.location.assign(res.portalUrl);
+    } catch (err) {
+      setBillingError(
+        err instanceof Error ? err.message : 'Unable to open customer billing portal.'
+      );
+    } finally {
+      setBillingPortalLoading(false);
     }
   };
 
@@ -414,9 +675,25 @@ export default function App() {
     promptId?: string,
     engine?: LiveAiEngineId
   ): Promise<{ promptText: string; answer: SimulatedAiAnswer }> => {
-    if (user.planId === 'free' && liveRuns.length >= activePlan.monthlyAnswers) {
+    if (!firebaseUser) {
       throw new Error(
-        `You reached the ${activePlan.monthlyAnswers} monthly live check cap on the Free plan. Upgrade in Settings → Billing for automated weekly monitoring.`
+        'Sign in with a free RankSignal account to run live AI checks (15 free NVIDIA NIM checks/month included).'
+      );
+    }
+
+    const selectedEngine: LiveAiEngineId =
+      engine ?? (effectivePlanId === 'free' ? 'nemotron' : 'gemini');
+
+    if (effectivePlanId === 'free' && selectedEngine === 'gemini') {
+      throw new Error(
+        'Web-grounded Gemini Search is included on Starter and above. On the Free plan, run manual checks on NVIDIA Nemotron, MiniMax, or DeepSeek R1.'
+      );
+    }
+
+    const usedCount = Math.max(liveRuns.length, billingStatus?.usage?.used ?? 0);
+    if (effectivePlanId === 'free' && usedCount >= activePlan.monthlyAnswers) {
+      throw new Error(
+        `You reached the ${activePlan.monthlyAnswers} monthly NVIDIA NIM live check cap on the Free plan. Upgrade in Settings → Billing for automated weekly monitoring.`
       );
     }
 
@@ -425,13 +702,27 @@ export default function App() {
       brandName: activeWebsite.brandName,
       domain: activeWebsite.domain,
       competitors: extraCompetitors.map((c) => c.name),
-      engine,
+      engine: selectedEngine,
     });
+
+    if (result.usage) {
+      setBillingStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              usage: result.usage!,
+            }
+          : prev
+      );
+    }
+
+    const engineLabel =
+      LIVE_ENGINE_OPTIONS.find((opt) => opt.id === result.engine)?.label ?? result.engine;
 
     const liveAnswer: SimulatedAiAnswer = {
       id: result.id,
       engine: result.engine,
-      checkedAt: 'Live · Just now',
+      checkedAt: `Live ${engineLabel} · Just now`,
       brandMentioned: result.brandMentioned,
       rankPosition: result.rankPosition,
       sentiment: result.sentiment,
@@ -469,7 +760,7 @@ export default function App() {
           p.id === existing.id
             ? {
                 ...p,
-                lastChecked: 'Live Gemini · Just now',
+                lastChecked: `Live ${engineLabel} · Just now`,
                 avgPosition: result.rankPosition ?? p.avgPosition,
                 topCompetitor: result.topCompetitor || p.topCompetitor,
                 answers: [liveAnswer, ...p.answers],
@@ -483,26 +774,22 @@ export default function App() {
         prompt: promptText.trim(),
         category: 'Buyer Recommendations',
         status: 'Active',
-        engines: ['gemini'],
+        engines: [result.engine],
         mentionRate: result.brandMentioned ? 100 : 0,
         avgPosition: result.rankPosition,
         topCompetitor: result.topCompetitor,
-        lastChecked: 'Live Gemini · Just now',
+        lastChecked: `Live ${engineLabel} · Just now`,
         answers: [liveAnswer],
       };
 
-      if (firebaseUser) {
-        const uid = firebaseUser.uid;
-        runCloudMutation(() => createPromptInCloud(uid, newPrompt));
-      }
+      const uid = firebaseUser.uid;
+      runCloudMutation(() => createPromptInCloud(uid, newPrompt));
 
       return [newPrompt, ...prev];
     });
 
-    if (firebaseUser) {
-      const uid = firebaseUser.uid;
-      runCloudMutation(() => createMonitoringRunInCloud(uid, runRecord));
-    }
+    const uid = firebaseUser.uid;
+    runCloudMutation(() => createMonitoringRunInCloud(uid, runRecord));
 
     return { promptText: result.prompt, answer: liveAnswer };
   };
@@ -531,7 +818,7 @@ export default function App() {
         prompt: liveResult.auditPrompt,
         brandName: liveResult.brandName,
         domain: liveResult.domain,
-        engine: 'gemini',
+        engine: liveResult.engine ?? 'gemini',
         brandMentioned: liveResult.brandMentioned,
         rankPosition: liveResult.rankPosition,
         sentiment: liveResult.sentiment,
@@ -617,7 +904,7 @@ export default function App() {
       answers: [
         {
           id: `ans-${Date.now()}`,
-          engine: payload.engines[0] ?? 'chatgpt',
+          engine: payload.engines[0] ?? 'nemotron',
           checkedAt: 'Just now (Demo)',
           brandMentioned: true,
           rankPosition: 2,
@@ -699,16 +986,12 @@ export default function App() {
         name: defaultName,
         role: DEFAULT_USER.role,
         workspaceName: defaultWorkspace,
-        planId: DEFAULT_USER.planId,
-        billingCycle: DEFAULT_USER.billingCycle,
       }));
       runCloudMutation(() =>
         updateUserWorkspaceInCloud(uid, {
           name: defaultName,
           role: DEFAULT_USER.role,
           workspaceName: defaultWorkspace,
-          planId: DEFAULT_USER.planId,
-          billingCycle: DEFAULT_USER.billingCycle,
         })
       );
       return;
@@ -732,21 +1015,57 @@ export default function App() {
       <AuthView
         route={authRoute}
         currentUser={user}
+        authLoading={authLoading}
         googleLoading={googleLoading}
         externalError={authError}
+        pendingVerificationEmail={pendingVerificationEmail}
         onNavigateAuth={openAuth}
         onBackToLanding={returnToMarketing}
         onGoogleSignIn={handleGoogleSignIn}
-        onAuthenticate={(nextUser, goToOnboarding) => {
-          setUser(nextUser);
-          if (goToOnboarding) {
-            openAuth('onboarding');
-          } else {
-            enterApp('overview');
-          }
+        onEmailSignIn={handleEmailSignIn}
+        onEmailSignUp={handleEmailSignUp}
+        onSendPasswordReset={handleSendPasswordReset}
+        onResendVerification={handleResendVerification}
+        onCheckVerification={handleCheckVerification}
+        onCancelVerification={handleCancelVerification}
+        onEnterDemoWorkspace={(demoUser) => {
+          setUser(demoUser);
+          enterApp('overview');
         }}
         onCompleteOnboarding={(payload) => {
-          handleAddWebsite(payload.brandName, payload.domain, payload.industry);
+          const replaceStarterSite =
+            firebaseUser &&
+            websites.length === 1 &&
+            websites[0].id === INITIAL_WEBSITES[0].id &&
+            activePlan.maxWebsites === 1;
+
+          const nextId = `site-${Date.now()}`;
+          const nextSite: TrackedWebsite = {
+            id: nextId,
+            brandName: payload.brandName,
+            domain: payload.domain,
+            industry: payload.industry,
+            addedAt: firebaseUser ? 'Cloud synced' : 'Live audit',
+            visibilityScore: 71,
+            mentionRate: 34,
+            shareOfVoice: 29.4,
+            status: 'Active',
+          };
+
+          if (replaceStarterSite && firebaseUser) {
+            const oldId = websites[0].id;
+            setWebsites([nextSite]);
+            setActiveWebsiteId(nextId);
+            const uid = firebaseUser.uid;
+            runCloudMutation(async () => {
+              await createWebsiteInCloud(uid, nextSite);
+              await updateUserWorkspaceInCloud(uid, { activeWebsiteId: nextId });
+              await deleteWebsiteInCloud(uid, oldId);
+            });
+          } else {
+            handleAddWebsite(payload.brandName, payload.domain, payload.industry);
+          }
+
           payload.competitors.forEach((comp) => {
             if (!['google', 'microsoft', 'adobe', 'hubspot'].includes(comp.toLowerCase())) {
               handleAddCompetitor(comp);
@@ -759,32 +1078,37 @@ export default function App() {
   }
 
   if (mode === 'app') {
+    const liveChecksUsedCount = firebaseUser
+      ? Math.max(liveRuns.length, billingStatus?.usage?.used ?? 0)
+      : liveRuns.length;
+
     return (
       <>
         <AppShell
           activeSection={appSection}
-          onSelectSection={(sec) => enterApp(sec)}
+          user={{ ...user, planId: effectivePlanId }}
           websites={websites}
-          activeWebsiteId={activeWebsite.id}
-          onSelectWebsite={handleSelectWebsite}
-          user={user}
-          isCloudSynced={Boolean(firebaseUser)}
+          activeWebsite={activeWebsite}
+          isCloudSignedIn={Boolean(firebaseUser)}
           cloudSyncing={cloudSyncing}
-          onPromptSignIn={() => openAuth('login')}
-          onBackToMarketing={returnToMarketing}
-          onSignOut={() => void handleSignOut()}
-          onQuickAddPrompt={() => {
-            setOpenCreatePromptFlag(true);
-            enterApp('prompts');
+          onSelectSection={(sec) => {
+            setAppSection(sec);
+            window.history.pushState(null, '', `#/app/${sec}`);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
+          onSelectWebsite={handleSelectWebsite}
+          onBackToLanding={returnToMarketing}
+          onSignOut={handleSignOut}
+          onOpenAudit={() => handleOpenAudit()}
         >
           {appSection === 'overview' && (
             <OverviewView
               website={activeWebsite}
               extraCompetitors={extraCompetitors}
-              promptCount={prompts.length}
               liveRuns={liveRuns}
-              onNavigate={(sec) => enterApp(sec)}
+              onOpenVisibility={() => enterApp('visibility')}
+              onOpenCompetitors={() => enterApp('competitors')}
+              onOpenCitations={(srcId) => enterApp('citations', srcId)}
             />
           )}
 
@@ -792,17 +1116,14 @@ export default function App() {
             <VisibilityView
               website={activeWebsite}
               prompts={prompts}
-              isFreePlan={user.planId === 'free'}
-              liveChecksUsed={liveRuns.length}
+              isFreePlan={effectivePlanId === 'free'}
+              liveChecksUsed={liveChecksUsedCount}
               liveChecksLimit={activePlan.monthlyAnswers}
-              onOpenBilling={() => enterApp('settings')}
+              onOpenBilling={() => enterApp('settings', undefined, 'billing')}
               onAddWebsite={handleAddWebsite}
               onAddCompetitor={handleAddCompetitor}
+              onOpenPrompts={() => enterApp('prompts')}
               onRunLiveCheck={handleRunLiveCheck}
-              onOpenPrompts={() => {
-                setOpenCreatePromptFlag(true);
-                enterApp('prompts');
-              }}
             />
           )}
 
@@ -810,33 +1131,45 @@ export default function App() {
             <PromptsView
               prompts={prompts}
               maxPrompts={activePlan.maxPrompts}
+              planName={activePlan.name}
+              isFreePlan={effectivePlanId === 'free'}
+              liveChecksUsed={liveChecksUsedCount}
+              liveChecksLimit={activePlan.monthlyAnswers}
               initialOpenCreate={openCreatePromptFlag}
-              onConsumeInitialCreate={() => setOpenCreatePromptFlag(false)}
+              onConsumeOpenCreate={() => setOpenCreatePromptFlag(false)}
               onCreatePrompt={handleCreatePrompt}
               onToggleStatus={handleTogglePromptStatus}
               onDeletePrompt={handleDeletePrompt}
-              onRunLivePrompt={async (promptText, promptId) => {
-                await handleRunLiveCheck(promptText, promptId);
-              }}
               onInspectVisibility={() => enterApp('visibility')}
+              onOpenBilling={() => enterApp('settings', undefined, 'billing')}
+              onRunLivePrompt={async (promptText, promptId) => {
+                await handleRunLiveCheck(
+                  promptText,
+                  promptId,
+                  effectivePlanId === 'free' ? 'nemotron' : 'gemini'
+                );
+              }}
             />
           )}
 
           {appSection === 'competitors' && (
             <CompetitorsView
-              brandName={activeWebsite.brandName}
+              website={activeWebsite}
               extraCompetitors={extraCompetitors}
               onAddCompetitor={handleAddCompetitor}
-              onNavigate={(sec, srcId) => enterApp(sec, srcId)}
+              onOpenCreatePrompt={() => {
+                setOpenCreatePromptFlag(true);
+                enterApp('prompts');
+              }}
+              onOpenVisibility={() => enterApp('visibility')}
             />
           )}
 
           {appSection === 'citations' && (
             <SourcesView
-              brandName={activeWebsite.brandName}
-              selectedSourceId={selectedSourceId}
-              onSelectSource={setSelectedSourceId}
-              onOpenAudit={(note) => handleOpenAudit(note)}
+              website={activeWebsite}
+              initialSourceId={selectedSourceId}
+              onOpenVisibility={() => enterApp('visibility')}
             />
           )}
 
@@ -844,17 +1177,27 @@ export default function App() {
             <ReportsView
               website={activeWebsite}
               extraCompetitors={extraCompetitors}
-              isAgencyPlan={user.planId === 'agency'}
-              isFreePlan={user.planId === 'free'}
-              onOpenBilling={() => enterApp('settings')}
+              isAgencyPlan={effectivePlanId === 'agency'}
+              isFreePlan={effectivePlanId === 'free'}
+              onOpenBilling={() => enterApp('settings', undefined, 'billing')}
             />
           )}
 
           {appSection === 'settings' && (
             <SettingsView
-              user={user}
+              user={{ ...user, planId: effectivePlanId }}
               websites={websites}
               team={team}
+              isCloudAccount={Boolean(firebaseUser)}
+              billingStatus={billingStatus}
+              billingBusyPlan={billingBusyPlan}
+              billingPortalLoading={billingPortalLoading}
+              billingError={billingError}
+              billingReturnBanner={billingReturnBanner}
+              initialTab={settingsTab}
+              onStartCheckout={handleStartCheckout}
+              onOpenBillingPortal={handleOpenBillingPortal}
+              onRefreshBillingStatus={refreshBillingStatus}
               onUpdateUser={handleUpdateUser}
               onAddWebsite={handleAddWebsite}
               onRemoveWebsite={handleRemoveWebsite}
@@ -866,51 +1209,28 @@ export default function App() {
         </AppShell>
 
         <FreeAuditModal
-          isOpen={auditModalOpen}
-          contextNote={auditContextNote}
+          open={auditModalOpen}
           onClose={() => setAuditModalOpen(false)}
-          onCompleteAudit={(nextBrand, nextDomain, _email, liveResult) => {
-            handleAuditCompleted(nextBrand, nextDomain, liveResult);
-          }}
+          contextNote={auditContextNote}
+          onAuditCompleted={handleAuditCompleted}
         />
       </>
     );
   }
 
   return (
-    <div id="top" className="min-h-screen flex flex-col bg-[#FBF7F2] text-[#0D1520]">
-      <MarketingHeader
-        onEnterApp={() => enterApp('overview')}
-        onOpenAuth={openAuth}
-      />
-
-      <main className="flex-1">
-        <div className="rs-view-enter">
-          <HomeView
-            brandName={activeWebsite.brandName}
-            onNavigate={(sec, srcId) => enterApp(sec, srcId)}
-            onOpenAuth={openAuth}
-            onOpenAudit={(note) => handleOpenAudit(note)}
-          />
-        </div>
-      </main>
-
-      <SiteFooter
-        onNavigateApp={(sec) => enterApp(sec)}
-        onOpenAuth={openAuth}
+    <div id="top" className="min-h-screen bg-[#FBF7F2] text-[#0D1520]">
+      <HomeView
+        onOpenAudit={handleOpenAudit}
+        onNavigateAuth={openAuth}
+        onEnterDemoWorkspace={() => enterApp('overview')}
       />
 
       <FreeAuditModal
-        isOpen={auditModalOpen}
-        contextNote={auditContextNote}
+        open={auditModalOpen}
         onClose={() => setAuditModalOpen(false)}
-        onOpenWorkspace={() => {
-          setAuditModalOpen(false);
-          enterApp('overview');
-        }}
-        onCompleteAudit={(nextBrand, nextDomain, _email, liveResult) => {
-          handleAuditCompleted(nextBrand, nextDomain, liveResult);
-        }}
+        contextNote={auditContextNote}
+        onAuditCompleted={handleAuditCompleted}
       />
     </div>
   );

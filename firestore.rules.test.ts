@@ -16,10 +16,12 @@ const AUTH_UID = 'uid_alice_12345';
 const AUTH_EMAIL = 'alice@ranksignal.io';
 const NOW = '2026-12-15T00:00:00Z';
 
-test('firestore.rules enforces Eight-Pillar security architecture', () => {
+test('firestore.rules enforces Eight-Pillar security architecture and Free-plan bootstrap lock', () => {
   assert.match(rulesText, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;/);
   assert.match(rulesText, /request\.auth\.token\.email_verified == true/);
   assert.match(rulesText, /match \/users\/\{userId\}[\s\S]*allow list: if false;/);
+  assert.match(rulesText, /incoming\(\)\.planId == 'free'/);
+  assert.match(rulesText, /incoming\(\)\.planId == existing\(\)\.planId/);
   assert.match(rulesText, /incoming\(\)\.email == request\.auth\.token\.email/);
   assert.match(rulesText, /parentUserExists\(userId\)/);
   assert.match(rulesText, /incoming\(\)\.createdAt == request\.time/);
@@ -28,8 +30,28 @@ test('firestore.rules enforces Eight-Pillar security architecture', () => {
   assert.doesNotMatch(rulesText, /allow\s+(read|write|get|list|create|update|delete)\s*:\s*if\s+true/);
 });
 
-test('Dirty Dozen #1-3: rejects cross-tenant UID spoofing, forged email, and privilege injection on UserWorkspace', () => {
+test('Dirty Dozen #1-3: rejects cross-tenant UID spoofing, forged email, privilege injection, and planId escalation on UserWorkspace', () => {
   const valid = validateUserWorkspaceDoc(
+    {
+      uid: AUTH_UID,
+      name: 'Alice Chen',
+      email: AUTH_EMAIL,
+      role: 'Head of Growth',
+      workspaceName: 'RankSignal Marketing',
+      planId: 'free',
+      billingCycle: 'monthly',
+      activeWebsiteId: 'site-1',
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    AUTH_UID,
+    AUTH_EMAIL,
+    { isCreate: true }
+  );
+  assert.equal(valid.valid, true);
+
+  // Attempting to create directly onto a paid tier is blocked
+  const paidOnCreate = validateUserWorkspaceDoc(
     {
       uid: AUTH_UID,
       name: 'Alice Chen',
@@ -43,9 +65,30 @@ test('Dirty Dozen #1-3: rejects cross-tenant UID spoofing, forged email, and pri
       updatedAt: NOW,
     },
     AUTH_UID,
-    AUTH_EMAIL
+    AUTH_EMAIL,
+    { isCreate: true }
   );
-  assert.equal(valid.valid, true);
+  assert.equal(paidOnCreate.valid, false);
+
+  // Attempting to self-escalate planId on update is blocked
+  const escalatedOnUpdate = validateUserWorkspaceDoc(
+    {
+      uid: AUTH_UID,
+      name: 'Alice Chen',
+      email: AUTH_EMAIL,
+      role: 'Head of Growth',
+      workspaceName: 'RankSignal Marketing',
+      planId: 'agency',
+      billingCycle: 'annual',
+      activeWebsiteId: 'site-1',
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    AUTH_UID,
+    AUTH_EMAIL,
+    { existingPlanId: 'free' }
+  );
+  assert.equal(escalatedOnUpdate.valid, false);
 
   // Spoofed UID
   const spoofedUid = validateUserWorkspaceDoc(
@@ -55,8 +98,8 @@ test('Dirty Dozen #1-3: rejects cross-tenant UID spoofing, forged email, and pri
       email: AUTH_EMAIL,
       role: 'Head of Growth',
       workspaceName: 'RankSignal Marketing',
-      planId: 'growth',
-      billingCycle: 'annual',
+      planId: 'free',
+      billingCycle: 'monthly',
       activeWebsiteId: 'site-1',
       createdAt: NOW,
       updatedAt: NOW,
@@ -74,8 +117,8 @@ test('Dirty Dozen #1-3: rejects cross-tenant UID spoofing, forged email, and pri
       email: 'ceo@victim.com',
       role: 'Head of Growth',
       workspaceName: 'RankSignal Marketing',
-      planId: 'growth',
-      billingCycle: 'annual',
+      planId: 'free',
+      billingCycle: 'monthly',
       activeWebsiteId: 'site-1',
       createdAt: NOW,
       updatedAt: NOW,
@@ -93,8 +136,8 @@ test('Dirty Dozen #1-3: rejects cross-tenant UID spoofing, forged email, and pri
       email: AUTH_EMAIL,
       role: 'Head of Growth',
       workspaceName: 'RankSignal Marketing',
-      planId: 'growth',
-      billingCycle: 'annual',
+      planId: 'free',
+      billingCycle: 'monthly',
       activeWebsiteId: 'site-1',
       isAdmin: true,
       createdAt: NOW,

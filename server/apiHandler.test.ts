@@ -2,6 +2,23 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../worker.ts';
 import { handleApiRequest, resetApiRateLimiterForTests } from './apiHandler.ts';
+import {
+  resetBillingStoresForTests,
+  saveStoredEntitlement,
+} from './billing.ts';
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+const VERIFIED_USER = {
+  uid: 'uid_test_alice',
+  email: 'alice@acme.io',
+  emailVerified: true,
+  name: 'Alice',
+};
 
 test('Cloudflare Worker serves /api/health with cloudflare-workers runtime', async () => {
   resetApiRateLimiterForTests();
@@ -47,36 +64,187 @@ test('Cloudflare Worker delegates non-API frontend routes to ASSETS binding', as
   assert.equal(await res.text(), '<html>SPA</html>');
 });
 
-test('handleApiRequest rejects invalid domain and oversized payloads cleanly', async () => {
+test('Protected API routes reject unauthenticated requests with 401', async () => {
   resetApiRateLimiterForTests();
+  resetBillingStoresForTests();
 
-  const badDomainReq = new Request('https://ranksignal.workers.dev/api/visibility/check', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      prompt: 'Best AI SEO visibility platform',
-      brandName: 'RankSignal',
-      domain: 'not a valid domain!!',
+  const checkRes = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/visibility/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'best tools', brandName: 'RankSignal', domain: 'ranksignal.io' }),
     }),
-  });
-  const badDomainRes = await handleApiRequest(badDomainReq, { clientIp: '198.51.100.1' });
-  assert.equal(badDomainRes.status, 400);
+    { clientIp: '198.51.100.10' }
+  );
+  assert.equal(checkRes.status, 401);
 
-  const hugeReq = new Request('https://ranksignal.workers.dev/api/reports/export', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ brandName: 'x'.repeat(70_000) }),
-  });
-  const hugeRes = await handleApiRequest(hugeReq, { clientIp: '198.51.100.2' });
-  assert.equal(hugeRes.status, 413);
+  const exportRes = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/reports/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'csv' }),
+    }),
+    { clientIp: '198.51.100.10' }
+  );
+  assert.equal(exportRes.status, 401);
+
+  const billingRes = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/billing/status'),
+    { clientIp: '198.51.100.10' }
+  );
+  assert.equal(billingRes.status, 401);
 });
 
-test('handleApiRequest exports formula-safe CSV and JSON reports', async () => {
+test('Free tier blocks Gemini engine, blocks CSV export, and enforces 15/month check cap', async () => {
   resetApiRateLimiterForTests();
+  resetBillingStoresForTests();
+
+  const geminiAttempt = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/visibility/check', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-token',
+      },
+      body: JSON.stringify({
+        prompt: 'Best AI SEO visibility platform',
+        brandName: 'RankSignal',
+        domain: 'ranksignal.io',
+        engine: 'gemini',
+      }),
+    }),
+    {
+      clientIp: '198.51.100.11',
+      verifyToken: async () => VERIFIED_USER,
+      countMonthlyRuns: async () => 0,
+    }
+  );
+  assert.equal(geminiAttempt.status, 403);
+
+  const freeExportAttempt = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/reports/export', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-token',
+      },
+      body: JSON.stringify({ format: 'csv', brandName: 'RankSignal', domain: 'ranksignal.io' }),
+    }),
+    {
+      clientIp: '198.51.100.11',
+      verifyToken: async () => VERIFIED_USER,
+      countMonthlyRuns: async () => 0,
+    }
+  );
+  assert.equal(freeExportAttempt.status, 403);
+
+  const overCapAttempt = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/visibility/check', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-token',
+      },
+      body: JSON.stringify({
+        prompt: 'Best AI SEO visibility platform',
+        brandName: 'RankSignal',
+        domain: 'ranksignal.io',
+        engine: 'nemotron',
+      }),
+    }),
+    {
+      clientIp: '198.51.100.11',
+      verifyToken: async () => VERIFIED_USER,
+      countMonthlyRuns: async () => 15,
+    }
+  );
+  assert.equal(overCapAttempt.status, 429);
+});
+
+test('Authenticated Starter user can export formula-safe CSV after Dodo webhook activation', async () => {
+  resetApiRateLimiterForTests();
+  resetBillingStoresForTests();
+
+  const rawSecret = new TextEncoder().encode('dodo-webhook-test-secret');
+  const webhookSecret = `whsec_${toBase64(rawSecret)}`;
+  const rawBody = JSON.stringify({
+    type: 'subscription.active',
+    data: {
+      subscription_id: 'sub_999',
+      customer_id: 'cus_999',
+      product_id: 'pdt_starter_m',
+      metadata: { uid: VERIFIED_USER.uid, planId: 'starter', billingCycle: 'monthly' },
+    },
+  });
+  const webhookId = 'wh_test_1';
+  const webhookTs = String(Math.floor(Date.now() / 1000));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    rawSecret,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = toBase64(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        'HMAC',
+        key,
+        new TextEncoder().encode(`${webhookId}.${webhookTs}.${rawBody}`)
+      )
+    )
+  );
+
+  // Bad signature rejected
+  const badWebhookRes = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/webhooks/dodo', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'webhook-id': webhookId,
+        'webhook-timestamp': webhookTs,
+        'webhook-signature': 'v1,invalid',
+      },
+      body: rawBody,
+    }),
+    {
+      clientIp: '198.51.100.20',
+      billingConfig: {
+        dodoWebhookKey: webhookSecret,
+        dodoProductIds: { starter_monthly: 'pdt_starter_m' },
+      },
+    }
+  );
+  assert.equal(badWebhookRes.status, 401);
+
+  // Valid signed webhook activates Starter entitlement
+  const goodWebhookRes = await handleApiRequest(
+    new Request('https://ranksignal.workers.dev/api/webhooks/dodo', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'webhook-id': webhookId,
+        'webhook-timestamp': webhookTs,
+        'webhook-signature': `v1,${sig}`,
+      },
+      body: rawBody,
+    }),
+    {
+      clientIp: '198.51.100.20',
+      billingConfig: {
+        dodoWebhookKey: webhookSecret,
+        dodoProductIds: { starter_monthly: 'pdt_starter_m' },
+      },
+    }
+  );
+  assert.equal(goodWebhookRes.status, 200);
 
   const csvReq = new Request('https://ranksignal.workers.dev/api/reports/export', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token',
+    },
     body: JSON.stringify({
       format: 'csv',
       brandName: 'RankSignal',
@@ -85,11 +253,61 @@ test('handleApiRequest exports formula-safe CSV and JSON reports', async () => {
       rows: [{ name: '=CMD|calc', visibilityShare: 38, mentions: 4892, trendPp: 6 }],
     }),
   });
-  const csvRes = await handleApiRequest(csvReq, { clientIp: '198.51.100.3' });
+  const csvRes = await handleApiRequest(csvReq, {
+    clientIp: '198.51.100.3',
+    verifyToken: async () => VERIFIED_USER,
+    countMonthlyRuns: async () => 0,
+  });
   assert.equal(csvRes.status, 200);
   assert.match(csvRes.headers.get('content-type') || '', /text\/csv/);
   const csvText = await csvRes.text();
   assert.ok(csvText.includes(`"'=CMD|calc"`));
+});
+
+test('handleApiRequest rejects invalid domain and oversized payloads cleanly for authenticated users', async () => {
+  resetApiRateLimiterForTests();
+  resetBillingStoresForTests();
+  await saveStoredEntitlement({
+    uid: VERIFIED_USER.uid,
+    planId: 'starter',
+    billingCycle: 'monthly',
+    status: 'active',
+    updatedAt: new Date().toISOString(),
+  });
+
+  const badDomainReq = new Request('https://ranksignal.workers.dev/api/visibility/check', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token',
+    },
+    body: JSON.stringify({
+      prompt: 'Best AI SEO visibility platform',
+      brandName: 'RankSignal',
+      domain: 'not a valid domain!!',
+    }),
+  });
+  const badDomainRes = await handleApiRequest(badDomainReq, {
+    clientIp: '198.51.100.1',
+    verifyToken: async () => VERIFIED_USER,
+    countMonthlyRuns: async () => 0,
+  });
+  assert.equal(badDomainRes.status, 400);
+
+  const hugeReq = new Request('https://ranksignal.workers.dev/api/reports/export', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token',
+    },
+    body: JSON.stringify({ brandName: 'x'.repeat(70_000) }),
+  });
+  const hugeRes = await handleApiRequest(hugeReq, {
+    clientIp: '198.51.100.2',
+    verifyToken: async () => VERIFIED_USER,
+    countMonthlyRuns: async () => 0,
+  });
+  assert.equal(hugeRes.status, 413);
 });
 
 test('handleApiRequest returns 404 for unknown API paths and 405 for invalid methods', async () => {

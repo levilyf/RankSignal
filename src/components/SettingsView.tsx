@@ -1,11 +1,15 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Bell,
   Building2,
   CheckCircle2,
   CreditCard,
+  ExternalLink,
   Globe,
+  Loader2,
   Plus,
+  ShieldCheck,
   Trash2,
   User,
   Users,
@@ -17,6 +21,7 @@ import {
   TrackedWebsite,
   WorkspaceUser,
 } from '../data/rankSignalModel';
+import type { BillingProviderId, BillingStatusResponse } from '../lib/apiClient';
 import {
   calculatePlanPrice,
   isValidAuditDomain,
@@ -27,6 +32,19 @@ interface SettingsViewProps {
   user: WorkspaceUser;
   websites: TrackedWebsite[];
   team: TeamMember[];
+  isCloudAccount?: boolean;
+  billingStatus?: BillingStatusResponse | null;
+  billingBusyPlan?: PricingPlan['id'] | null;
+  billingPortalLoading?: boolean;
+  billingError?: string;
+  billingReturnBanner?: string;
+  initialTab?: SettingsTab;
+  onStartCheckout?: (
+    provider: BillingProviderId,
+    planId: Exclude<PricingPlan['id'], 'free'>
+  ) => Promise<void>;
+  onOpenBillingPortal?: () => Promise<void>;
+  onRefreshBillingStatus?: () => Promise<void>;
   onUpdateUser: (patch: Partial<WorkspaceUser>) => void;
   onAddWebsite: (brandName: string, domain: string, industry: string) => void;
   onRemoveWebsite: (id: string) => void;
@@ -35,7 +53,7 @@ interface SettingsViewProps {
   onResetDemoWorkspace: () => void;
 }
 
-type SettingsTab =
+export type SettingsTab =
   | 'profile'
   | 'workspace'
   | 'websites'
@@ -56,6 +74,16 @@ export function SettingsView({
   user,
   websites,
   team,
+  isCloudAccount = false,
+  billingStatus = null,
+  billingBusyPlan = null,
+  billingPortalLoading = false,
+  billingError = '',
+  billingReturnBanner = '',
+  initialTab,
+  onStartCheckout,
+  onOpenBillingPortal,
+  onRefreshBillingStatus,
   onUpdateUser,
   onAddWebsite,
   onRemoveWebsite,
@@ -63,8 +91,9 @@ export function SettingsView({
   onRemoveMember,
   onResetDemoWorkspace,
 }: SettingsViewProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('profile');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'profile');
   const [savedNotice, setSavedNotice] = useState('');
+  const [selectedProvider, setSelectedProvider] = useState<BillingProviderId>('dodo');
 
   // Profile & workspace controlled fields
   const [nameInput, setNameInput] = useState(user.name);
@@ -89,8 +118,29 @@ export function SettingsView({
     productUpdates: false,
   });
 
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (billingStatus?.entitlement?.provider) {
+      setSelectedProvider(billingStatus.entitlement.provider);
+    } else if (
+      billingStatus?.providers &&
+      !billingStatus.providers.dodo.configured &&
+      billingStatus.providers.lemon_squeezy.configured
+    ) {
+      setSelectedProvider('lemon_squeezy');
+    }
+  }, [billingStatus]);
+
+  const effectivePlanId = isCloudAccount
+    ? billingStatus?.entitlement?.planId ?? user.planId
+    : user.planId;
   const activePlan =
-    PRICING_PLANS.find((p) => p.id === user.planId) ?? PRICING_PLANS[0];
+    PRICING_PLANS.find((p) => p.id === effectivePlanId) ?? PRICING_PLANS[0];
   const atWebsiteCap = websites.length >= activePlan.maxWebsites;
 
   const flashSaved = (msg: string) => {
@@ -101,7 +151,7 @@ export function SettingsView({
   const handleSaveProfile = (e: FormEvent) => {
     e.preventDefault();
     onUpdateUser({ name: nameInput.trim() || user.name, role: roleInput.trim() || user.role });
-    flashSaved('Profile preferences saved locally.');
+    flashSaved(isCloudAccount ? 'Profile saved to cloud workspace.' : 'Profile preferences saved locally.');
   };
 
   const handleSaveWorkspace = (e: FormEvent) => {
@@ -138,13 +188,31 @@ export function SettingsView({
     onInviteMember(memberName.trim(), memberEmail.trim(), memberRole);
     setMemberName('');
     setMemberEmail('');
-    flashSaved('Team invite added (demo workspace).');
+    flashSaved('Team roster updated.');
   };
 
-  const handleSwitchPlan = (planId: PricingPlan['id']) => {
-    onUpdateUser({ planId });
-    flashSaved(`Switched demo subscription to ${planId.toUpperCase()}.`);
+  const handlePlanAction = async (planId: PricingPlan['id']) => {
+    if (!isCloudAccount) {
+      onUpdateUser({ planId });
+      flashSaved(`Switched demo preview to ${planId.toUpperCase()}.`);
+      return;
+    }
+
+    if (planId === 'free') {
+      if (billingStatus?.entitlement?.provider && onOpenBillingPortal) {
+        await onOpenBillingPortal();
+      }
+      return;
+    }
+
+    if (onStartCheckout) {
+      await onStartCheckout(selectedProvider, planId);
+    }
   };
+
+  const usageUsed = billingStatus?.usage?.used ?? 0;
+  const usageLimit = billingStatus?.usage?.limit ?? activePlan.monthlyAnswers;
+  const usagePct = usageLimit > 0 ? Math.min(100, Math.round((usageUsed / usageLimit) * 100)) : 0;
 
   return (
     <div className="max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 pt-7 pb-16 space-y-6">
@@ -250,7 +318,7 @@ export function SettingsView({
                     Workspace management
                   </h2>
                   <p className="mt-0.5 text-xs text-[#5A6270]">
-                    Configure your organization display name and local demo data preferences.
+                    Configure your organization display name and workspace preferences.
                   </p>
                 </div>
                 <div>
@@ -273,19 +341,21 @@ export function SettingsView({
               </form>
 
               <div className="pt-5 border-t border-[#F0E8DE]">
-                <h3 className="text-sm font-bold text-[#0D1520]">Reset demonstration workspace</h3>
+                <h3 className="text-sm font-bold text-[#0D1520]">Reset workspace profile</h3>
                 <p className="mt-1 text-xs text-[#5A6270]">
-                  Restore default RankSignal demonstration websites, prompts, competitors, and team members.
+                  {isCloudAccount
+                    ? 'Restore default display name and workspace title without changing your subscription plan.'
+                    : 'Restore default RankSignal demonstration websites, prompts, competitors, and team members.'}
                 </p>
                 <button
                   type="button"
                   onClick={() => {
                     onResetDemoWorkspace();
-                    flashSaved('Demo workspace restored to defaults.');
+                    flashSaved('Workspace defaults restored.');
                   }}
                   className="mt-3 px-4 py-2 text-xs font-semibold text-[#0D1520] bg-[#F5ECE3] hover:bg-[#ECE0D3] rounded-xl cursor-pointer"
                 >
-                  Restore demo defaults
+                  Restore defaults
                 </button>
               </div>
             </div>
@@ -384,11 +454,15 @@ export function SettingsView({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="font-display text-lg font-bold text-[#0D1520]">
-                    Subscription & billing
+                    Subscription &amp; billing
                   </h2>
                   <p className="mt-0.5 text-xs text-[#5A6270]">
                     Current plan: <strong className="text-[#0D1520]">{activePlan.name}</strong> (
-                    {user.billingCycle} billing · demo mode, no charges applied).
+                    {user.billingCycle} billing
+                    {isCloudAccount
+                      ? ` · ${billingStatus?.entitlement?.status ?? 'free'}`
+                      : ' · demo preview mode'}
+                    ).
                   </p>
                 </div>
 
@@ -410,11 +484,124 @@ export function SettingsView({
                 </div>
               </div>
 
+              {billingReturnBanner && (
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-3">
+                  <span>{billingReturnBanner}</span>
+                  {onRefreshBillingStatus && (
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshBillingStatus()}
+                      className="font-semibold text-emerald-800 underline cursor-pointer shrink-0"
+                    >
+                      Refresh status
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {billingError && (
+                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{billingError}</span>
+                </div>
+              )}
+
+              {/* Server-enforced usage + Checkout Provider Selector */}
+              {isCloudAccount ? (
+                <div className="p-4 rounded-xl bg-[#FAF5EF] border border-[#EDE4DA] space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#0D1520]">
+                        <ShieldCheck className="w-4 h-4 text-[#FF5A0A]" />
+                        <span>Monthly live check quota</span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#5A6270]">
+                        <strong className="text-[#0D1520] tabular-nums">{usageUsed}</strong> of{' '}
+                        <strong className="text-[#0D1520] tabular-nums">{usageLimit}</strong>{' '}
+                        checks used this month on {activePlan.name}.
+                      </p>
+                    </div>
+
+                    {effectivePlanId !== 'free' &&
+                      billingStatus?.entitlement?.provider &&
+                      onOpenBillingPortal && (
+                        <button
+                          type="button"
+                          disabled={billingPortalLoading}
+                          onClick={() => void onOpenBillingPortal()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0D1520] bg-white border border-[#E5DBD0] hover:bg-[#FAF6F0] rounded-xl cursor-pointer"
+                        >
+                          {billingPortalLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          )}
+                          <span>Manage subscription &amp; invoices</span>
+                        </button>
+                      )}
+                  </div>
+
+                  <div className="h-2 rounded-full bg-[#EAE0D5] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#FF5A0A] transition-all"
+                      style={{ width: `${usagePct}%` }}
+                    />
+                  </div>
+
+                  <div className="pt-2 border-t border-[#EAE0D5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-semibold text-[#0D1520]">
+                        Checkout provider (Merchant of Record)
+                      </div>
+                      <div className="text-[11px] text-[#5A6270]">
+                        Choose Dodo Payments or Lemon Squeezy for global tax-handled checkout.
+                      </div>
+                    </div>
+
+                    <div className="inline-flex items-center gap-1 p-1 bg-white border border-[#E5DBD0] rounded-xl self-start">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProvider('dodo')}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                          selectedProvider === 'dodo'
+                            ? 'bg-[#0D1520] text-white'
+                            : 'text-[#4B5563] hover:text-[#0D1520]'
+                        }`}
+                      >
+                        Dodo Payments
+                        {billingStatus?.providers?.dodo?.configured ? ' · Ready' : ''}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProvider('lemon_squeezy')}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                          selectedProvider === 'lemon_squeezy'
+                            ? 'bg-[#0D1520] text-white'
+                            : 'text-[#4B5563] hover:text-[#0D1520]'
+                        }`}
+                      >
+                        Lemon Squeezy
+                        {billingStatus?.providers?.lemon_squeezy?.configured ? ' · Ready' : ''}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-[#FAF5EF] border border-[#EDE4DA] text-xs text-[#5A6270]">
+                  You are exploring the local <strong>Demo Workspace</strong>. Plan switching below
+                  previews tier layouts locally—sign in with Google or email to start a real Dodo
+                  Payments or Lemon Squeezy checkout.
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 {PRICING_PLANS.map((plan) => {
-                  const isCurrent = plan.id === user.planId;
+                  const isCurrent = plan.id === effectivePlanId;
                   const isFree = plan.monthlyPrice === 0;
                   const price = calculatePlanPrice(plan.monthlyPrice, user.billingCycle);
+                  const isBusy = billingBusyPlan === plan.id;
+                  const disableFreeButton = isCurrent || (isCloudAccount && isFree && !billingStatus?.entitlement?.provider);
+
                   return (
                     <div
                       key={plan.id}
@@ -455,15 +642,32 @@ export function SettingsView({
                       </div>
                       <button
                         type="button"
-                        disabled={isCurrent}
-                        onClick={() => handleSwitchPlan(plan.id)}
-                        className={`mt-4 w-full py-2 text-xs font-semibold rounded-lg transition-colors ${
+                        disabled={disableFreeButton || billingBusyPlan !== null}
+                        onClick={() => void handlePlanAction(plan.id)}
+                        className={`mt-4 w-full py-2 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 transition-colors ${
                           isCurrent
                             ? 'bg-[#FCE5D2] text-[#9A4212] cursor-default'
-                            : 'bg-[#0D1520] hover:bg-[#1E293B] text-white cursor-pointer'
+                            : disableFreeButton
+                            ? 'bg-[#F2EAE1] text-[#6B7280] cursor-not-allowed'
+                            : 'bg-[#0D1520] hover:bg-[#1E293B] text-white cursor-pointer disabled:opacity-60'
                         }`}
                       >
-                        {isCurrent ? 'Active plan' : `Switch to ${plan.name}`}
+                        {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>
+                          {isCurrent
+                            ? 'Active plan'
+                            : isFree
+                            ? isCloudAccount
+                              ? billingStatus?.entitlement?.provider
+                                ? 'Manage / Cancel in Portal'
+                                : 'Default free tier'
+                              : 'Switch to Free'
+                            : isCloudAccount
+                            ? `Upgrade via ${
+                                selectedProvider === 'dodo' ? 'Dodo' : 'Lemon Squeezy'
+                              }`
+                            : `Switch to ${plan.name}`}
+                        </span>
                       </button>
                     </div>
                   );

@@ -383,7 +383,7 @@ export function PromptsView({
                               try {
                                 await onRunLivePrompt(item.prompt, item.id);
                                 setRunMessage(
-                                  `Live Gemini check finished for “${item.prompt}”. Open AI Visibility to inspect citations.`
+                                  `Live visibility check finished for “${item.prompt}”. Open AI Visibility to inspect citations.`
                                 );
                               } catch (err) {
                                 setRunMessage(

@@ -410,7 +410,7 @@ export function HomeView({
         </div>
 
         <p className="mt-6 text-xs text-[#5A6270]">
-          Free accounts include 10 manual web-grounded Gemini checks per month with no background runs. Paid plans run scheduled unpersonalized queries across ChatGPT, Perplexity, Claude, and Gemini with predictable monthly allowances.
+          Free accounts include 15 manual NVIDIA NIM checks per month (Nemotron, MiniMax & DeepSeek R1) with no background runs. Paid plans unlock web-grounded Gemini Search and scheduled multi-engine tracking with predictable monthly allowances.
         </p>
       </section>
 

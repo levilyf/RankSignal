@@ -125,8 +125,11 @@ export function VisibilityView({
     window.setTimeout(() => setCompAddedMsg(''), 3000);
   };
 
+  const effectiveLiveEngine: LiveAiEngineId =
+    isFreePlan && liveEngine === 'gemini' ? 'nemotron' : liveEngine;
+
   const activeLiveEngineMeta =
-    LIVE_ENGINE_OPTIONS.find((e) => e.id === liveEngine) ?? LIVE_ENGINE_OPTIONS[0];
+    LIVE_ENGINE_OPTIONS.find((e) => e.id === effectiveLiveEngine) ?? LIVE_ENGINE_OPTIONS[1];
 
   const executeLiveCheck = async (promptText: string, promptId?: string) => {
     const trimmed = promptText.trim();
@@ -139,7 +142,7 @@ export function VisibilityView({
     setIsRunningLive(true);
     setRunningRowId(promptId ?? 'custom');
     try {
-      const result = await onRunLiveCheck(trimmed, promptId, liveEngine);
+      const result = await onRunLiveCheck(trimmed, promptId, effectiveLiveEngine);
       setSelectedAnswer(result);
       setLivePromptInput('');
       setLiveSuccessMsg(
@@ -251,20 +254,31 @@ export function VisibilityView({
             aria-label="Live AI engine selection"
             className="flex flex-wrap items-center gap-1 p-1 bg-[#F5EFE8] rounded-xl"
           >
-            {LIVE_ENGINE_OPTIONS.map((eng) => (
-              <button
-                key={eng.id}
-                type="button"
-                onClick={() => setLiveEngine(eng.id)}
-                className={`px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
-                  liveEngine === eng.id
-                    ? 'bg-white text-[#0D1520] shadow-xs'
-                    : 'text-[#5A6270] hover:text-[#0D1520]'
-                }`}
-              >
-                {eng.label}
-              </button>
-            ))}
+            {LIVE_ENGINE_OPTIONS.map((eng) => {
+              const lockedOnFree = isFreePlan && eng.id === 'gemini';
+              return (
+                <button
+                  key={eng.id}
+                  type="button"
+                  disabled={lockedOnFree}
+                  title={
+                    lockedOnFree
+                      ? 'Web-grounded Gemini Search requires Starter or above'
+                      : eng.providerLabel
+                  }
+                  onClick={() => setLiveEngine(eng.id)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    lockedOnFree
+                      ? 'text-[#9CA3AF] cursor-not-allowed opacity-60'
+                      : liveEngine === eng.id
+                        ? 'bg-white text-[#0D1520] shadow-xs cursor-pointer'
+                        : 'text-[#5A6270] hover:text-[#0D1520] cursor-pointer'
+                  }`}
+                >
+                  {lockedOnFree ? `${eng.label} · Pro` : eng.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -309,11 +323,11 @@ export function VisibilityView({
         {isFreePlan && (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F2EAE1] text-xs text-[#5A6270]">
             <span className="tabular-nums">
-              Free plan manual quota:{' '}
+              Free plan NVIDIA NIM quota:{' '}
               <strong className={atLiveCheckCap ? 'text-[#D94A08]' : 'text-[#0D1520]'}>
-                {liveChecksUsed} / {liveChecksLimit} live checks used
+                {liveChecksUsed} / {liveChecksLimit} manual checks used
               </strong>{' '}
-              · Manual checks only · No background scheduling
+              · Nemotron, MiniMax & DeepSeek R1 · No background scheduling
             </span>
             {onOpenBilling && (
               <button

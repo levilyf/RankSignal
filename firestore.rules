@@ -213,6 +213,7 @@ service cloud.firestore {
       allow create: if isOwner(userId)
         && isValidId(userId)
         && isValidUserWorkspace(incoming(), userId)
+        && incoming().planId == 'free'
         && incoming().email == request.auth.token.email
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -222,17 +223,18 @@ service cloud.firestore {
         && isValidUserWorkspace(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().email == existing().email
+        && incoming().planId == existing().planId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           // Action: Update profile & workspace info
           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'updatedAt']) ||
-          // Action: Update subscription & billing selection
-          incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'billingCycle', 'updatedAt']) ||
+          // Action: Update billing cycle preference (planId is server/billing-managed)
+          incoming().diff(existing()).affectedKeys().hasOnly(['billingCycle', 'updatedAt']) ||
           // Action: Switch active tracked website
           incoming().diff(existing()).affectedKeys().hasOnly(['activeWebsiteId', 'updatedAt']) ||
           // Action: Full workspace sync on reset/onboarding
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'planId', 'billingCycle', 'activeWebsiteId', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'workspaceName', 'billingCycle', 'activeWebsiteId', 'updatedAt'])
         );
 
       allow delete: if false;

@@ -75,7 +75,8 @@ export function clampNumber(value: number, min: number, max: number): number {
 export function validateUserWorkspaceDoc(
   data: Record<string, unknown>,
   authUid: string,
-  authEmail: string
+  authEmail: string,
+  options: { isCreate?: boolean; existingPlanId?: PricingPlan['id'] } = {}
 ): ValidationResult {
   const allowedKeys = [
     'uid',
@@ -117,6 +118,12 @@ export function validateUserWorkspaceDoc(
   }
   if (!ALLOWED_PLANS.includes(data.planId as PricingPlan['id'])) {
     return { valid: false, reason: 'Invalid planId enum value' };
+  }
+  if (options.isCreate && data.planId !== 'free') {
+    return { valid: false, reason: 'New workspaces must initialize on free planId' };
+  }
+  if (options.existingPlanId && data.planId !== options.existingPlanId) {
+    return { valid: false, reason: 'Client cannot escalate planId directly' };
   }
   if (!ALLOWED_BILLING.includes(data.billingCycle as 'monthly' | 'annual')) {
     return { valid: false, reason: 'Invalid billingCycle enum value' };

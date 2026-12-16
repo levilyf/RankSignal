@@ -5,6 +5,8 @@ import {
   Check,
   CheckCircle2,
   Globe,
+  Loader2,
+  MailCheck,
   Plus,
   Sparkles,
   X,
@@ -22,8 +24,16 @@ interface AuthViewProps {
   route: AuthRoute;
   onNavigateAuth: (route: AuthRoute) => void;
   onBackToLanding: () => void;
-  onAuthenticate: (user: WorkspaceUser, goToOnboarding: boolean) => void;
+  onEnterDemoWorkspace: (user: WorkspaceUser) => void;
   onGoogleSignIn: (isSignup: boolean) => Promise<void>;
+  onEmailSignIn: (email: string, password: string) => Promise<void>;
+  onEmailSignUp: (name: string, email: string, password: string) => Promise<void>;
+  onSendPasswordReset: (email: string) => Promise<void>;
+  pendingVerificationEmail?: string | null;
+  onResendVerification?: () => Promise<void>;
+  onCheckVerification?: () => Promise<void>;
+  onCancelVerification?: () => Promise<void>;
+  authLoading?: boolean;
   googleLoading?: boolean;
   externalError?: string;
   onCompleteOnboarding: (payload: {
@@ -42,8 +52,16 @@ export function AuthView({
   route,
   onNavigateAuth,
   onBackToLanding,
-  onAuthenticate,
+  onEnterDemoWorkspace,
   onGoogleSignIn,
+  onEmailSignIn,
+  onEmailSignUp,
+  onSendPasswordReset,
+  pendingVerificationEmail = null,
+  onResendVerification,
+  onCheckVerification,
+  onCancelVerification,
+  authLoading = false,
   googleLoading = false,
   externalError = '',
   onCompleteOnboarding,
@@ -55,6 +73,7 @@ export function AuthView({
   const [password, setPassword] = useState('');
   const [formError, setFormError] = useState('');
   const [resetSent, setResetSent] = useState(false);
+  const [verificationResent, setVerificationResent] = useState(false);
 
   // Onboarding wizard state
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -73,8 +92,9 @@ export function AuthView({
   ]);
 
   const displayedError = formError || externalError;
+  const busy = authLoading || googleLoading;
 
-  const handleLoginSubmit = (e: FormEvent) => {
+  const handleLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
       setFormError('Enter a valid work email address.');
@@ -85,21 +105,10 @@ export function AuthView({
       return;
     }
     setFormError('');
-    const derivedName =
-      email.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) ||
-      'Alex Morgan';
-    onAuthenticate(
-      {
-        ...currentUser,
-        name: derivedName,
-        email: email.trim(),
-        authProvider: 'email',
-      },
-      false
-    );
+    await onEmailSignIn(email.trim(), password);
   };
 
-  const handleSignupSubmit = (e: FormEvent) => {
+  const handleSignupSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (name.trim().length < 2) {
       setFormError('Enter your full name.');
@@ -114,16 +123,7 @@ export function AuthView({
       return;
     }
     setFormError('');
-    onAuthenticate(
-      {
-        ...currentUser,
-        name: name.trim(),
-        email: email.trim(),
-        workspaceName: `${name.trim().split(' ')[0]}'s Workspace`,
-        authProvider: 'email',
-      },
-      true
-    );
+    await onEmailSignUp(name.trim(), email.trim(), password);
   };
 
   const handleGoogleLogin = (isSignup: boolean) => {
@@ -131,14 +131,19 @@ export function AuthView({
     void onGoogleSignIn(isSignup);
   };
 
-  const handleForgotSubmit = (e: FormEvent) => {
+  const handleForgotSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
       setFormError('Enter the work email associated with your account.');
       return;
     }
     setFormError('');
-    setResetSent(true);
+    try {
+      await onSendPasswordReset(email.trim());
+      setResetSent(true);
+    } catch {
+      // Error surfaced via externalError
+    }
   };
 
   const addCustomCompetitor = () => {
@@ -199,7 +204,66 @@ export function AuthView({
       </header>
 
       <main className="flex-1 flex items-center justify-center px-4 py-8 sm:py-12">
-        {route === 'onboarding' ? (
+        {pendingVerificationEmail ? (
+          <div className="rs-view-enter w-full max-w-md bg-[#FFFDFB] border border-[#EDE4DA] rounded-2xl p-6 sm:p-8 shadow-[0_2px_12px_rgba(24,18,12,0.04)] text-center space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-[#FCEEE2] border border-[#F5D3B8] flex items-center justify-center mx-auto">
+              <MailCheck className="w-6 h-6 text-[#D94A08]" />
+            </div>
+            <h1 className="font-display text-2xl font-extrabold text-[#0D1520]">
+              Verify your work email
+            </h1>
+            <p className="text-sm text-[#4B5563] leading-relaxed">
+              We sent a verification link to{' '}
+              <strong className="text-[#0D1520]">{pendingVerificationEmail}</strong>. Open that
+              email and click the link to activate your Free cloud workspace.
+            </p>
+
+            {displayedError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 text-left">
+                {displayedError}
+              </div>
+            )}
+
+            {verificationResent && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                Verification email resent. Check your inbox and spam folder.
+              </div>
+            )}
+
+            <div className="pt-2 space-y-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onCheckVerification?.()}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] disabled:opacity-60 rounded-xl cursor-pointer"
+              >
+                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>I&apos;ve verified — Continue</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setVerificationResent(false);
+                  await onResendVerification?.();
+                  setVerificationResent(true);
+                }}
+                className="w-full px-4 py-2 text-xs font-semibold text-[#0D1520] bg-[#F5ECE3] hover:bg-[#ECE0D3] rounded-xl cursor-pointer"
+              >
+                Resend verification email
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void onCancelVerification?.()}
+                className="text-xs font-medium text-[#5A6270] hover:text-[#0D1520] cursor-pointer"
+              >
+                Use a different account
+              </button>
+            </div>
+          </div>
+        ) : route === 'onboarding' ? (
           <div className="rs-view-enter w-full max-w-xl bg-[#FFFDFB] border border-[#EDE4DA] rounded-2xl p-6 sm:p-8 shadow-[0_2px_12px_rgba(24,18,12,0.04)]">
             <div className="flex items-center justify-between gap-4 pb-5 border-b border-[#EFE7DE]">
               <div>
@@ -380,7 +444,7 @@ export function AuthView({
             {step === 3 && (
               <div className="mt-6 space-y-4">
                 <p className="text-sm text-[#4B5563]">
-                  Select the commercial prompt groups to pre-load in your demonstration workspace.
+                  Select the commercial prompt groups to load into your workspace.
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {PROMPT_CATEGORIES.map((cat) => {
@@ -413,8 +477,8 @@ export function AuthView({
                 <div className="p-3.5 rounded-xl bg-[#FAF5EF] border border-[#EDE4DA] text-xs text-[#4B5563] flex items-start gap-2.5">
                   <Sparkles className="w-4 h-4 text-[#FF5A0A] shrink-0 mt-0.5" />
                   <span>
-                    Your workspace initializes with realistic demonstration monitoring data so you
-                    can test charts, citations, and exports right away.
+                    Your workspace starts on the <strong>$0 Free plan</strong> (1 website, 5 tracked
+                    prompts, 15 live NVIDIA NIM checks/month). Upgrade anytime in Settings.
                   </span>
                 </div>
               </div>
@@ -435,7 +499,7 @@ export function AuthView({
                   onClick={handleFinishOnboarding}
                   className="text-xs font-medium text-[#5A6270] hover:text-[#0D1520] underline underline-offset-4 cursor-pointer"
                 >
-                  Skip setup & use demo defaults
+                  Skip setup &amp; continue
                 </button>
               )}
 
@@ -481,9 +545,9 @@ export function AuthView({
                     Reset link sent
                   </h1>
                   <p className="text-sm text-[#4B5563] leading-relaxed">
-                    In this frontend preview, no real email is dispatched. If{' '}
-                    <strong className="text-[#0D1520]">{email}</strong> matches an account, a reset
-                    link would arrive shortly.
+                    We sent password recovery instructions to{' '}
+                    <strong className="text-[#0D1520]">{email}</strong>. Check your inbox and spam
+                    folder to finish resetting your password.
                   </p>
                   <button
                     type="button"
@@ -505,9 +569,9 @@ export function AuthView({
                     Enter your work email and we’ll send password recovery instructions.
                   </p>
 
-                  {formError && (
+                  {displayedError && (
                     <div className="mt-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-                      {formError}
+                      {displayedError}
                     </div>
                   )}
 
@@ -530,9 +594,11 @@ export function AuthView({
                     </div>
                     <button
                       type="submit"
-                      className="w-full px-4 py-2.5 text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] rounded-xl transition-colors cursor-pointer"
+                      disabled={busy}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
                     >
-                      Send reset instructions
+                      {authLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>Send reset instructions</span>
                     </button>
                   </form>
 
@@ -559,13 +625,13 @@ export function AuthView({
                 <p className="mt-1.5 text-sm text-[#4B5563]">
                   {route === 'login'
                     ? 'Sign in to access your AI search visibility workspace.'
-                    : 'Start tracking how AI search recommends your brand in minutes.'}
+                    : 'Start free with 15 monthly NVIDIA NIM visibility checks and upgrade anytime.'}
                 </p>
 
                 {/* Google Login UI (Firebase Auth) */}
                 <button
                   type="button"
-                  disabled={googleLoading}
+                  disabled={busy}
                   onClick={() => handleGoogleLogin(route === 'signup')}
                   className="mt-6 w-full inline-flex items-center justify-center gap-2.5 px-4 py-2.5 text-sm font-semibold text-[#0D1520] bg-white border border-[#E5DBD0] hover:bg-[#FAF6F0] active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed rounded-xl transition-all cursor-pointer"
                 >
@@ -579,12 +645,12 @@ export function AuthView({
                   </span>
                 </button>
                 <p className="mt-2 text-center text-[11px] text-[#6B7280]">
-                  Syncs your tracked websites, prompts, and team securely to Firebase Cloud.
+                  Syncs your tracked websites, prompts, and billing securely to Firebase Cloud.
                 </p>
 
                 <div className="my-5 flex items-center gap-3 text-xs text-[#7A828F]">
                   <span className="h-px flex-1 bg-[#EFE7DE]" />
-                  <span>or preview with email</span>
+                  <span>or continue with email</span>
                   <span className="h-px flex-1 bg-[#EFE7DE]" />
                 </div>
 
@@ -668,17 +734,21 @@ export function AuthView({
 
                   <button
                     type="submit"
-                    className="group w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] rounded-xl transition-all cursor-pointer"
+                    disabled={busy}
+                    className="group w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-sm font-semibold text-white bg-[#FF5A0A] hover:bg-[#E84E04] active:scale-[0.98] disabled:opacity-60 rounded-xl transition-all cursor-pointer"
                   >
-                    <span>{route === 'login' ? 'Log in' : 'Create account'}</span>
-                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                    {authLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{route === 'login' ? 'Log in' : 'Create free account'}</span>
+                    {!authLoading && (
+                      <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                    )}
                   </button>
                 </form>
 
                 <div className="mt-5 pt-4 border-t border-[#EFE7DE] flex flex-col gap-2.5 text-center">
                   <button
                     type="button"
-                    onClick={() => onAuthenticate(currentUser, false)}
+                    onClick={() => onEnterDemoWorkspace(currentUser)}
                     className="text-xs font-semibold text-[#134385] hover:text-[#0D1520] cursor-pointer"
                   >
                     Skip login and explore Demo Workspace →

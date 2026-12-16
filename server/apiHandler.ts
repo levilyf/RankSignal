@@ -1,4 +1,36 @@
 import {
+  canUseEngineOnPlan,
+  canUseExportsAndBriefs,
+  canUseWhiteLabelExport,
+  createDodoCheckoutSession,
+  createDodoPortalSession,
+  createLemonSqueezyCheckoutSession,
+  fetchLemonSqueezyPortalUrl,
+  getBillingProvidersStatus,
+  getMonthlyCheckLimit,
+  getMonthlyUsageCount,
+  getMonthStartIso,
+  getStoredEntitlement,
+  incrementMonthlyUsageCount,
+  isPaidPlanId,
+  normalizeBillingCycle,
+  parseDodoWebhookEvent,
+  parseLemonSqueezyWebhookEvent,
+  resolveBillingConfig,
+  saveStoredEntitlement,
+  verifyDodoWebhookSignature,
+  verifyLemonSqueezyWebhookSignature,
+  type BillingEnvConfig,
+  type BillingProviderId,
+  type KvLike,
+} from './billing.ts';
+import {
+  countUserMonthlyRunsViaFirestoreRest,
+  extractBearerToken,
+  verifyFirebaseIdToken,
+  type VerifiedFirebaseUser,
+} from './firebaseAuth.ts';
+import {
   classifyGeminiError,
   GEMINI_MODEL,
   getGeminiClient,
@@ -29,8 +61,16 @@ export interface ApiHandlerContext {
   geminiApiKey?: string;
   nvidiaApiKey?: string;
   nvidiaModelOverrides?: Record<string, string | undefined>;
+  firebaseProjectId?: string;
+  firebaseDatabaseId?: string;
+  billingKv?: KvLike;
+  billingConfig?: Partial<BillingEnvConfig>;
   clientIp?: string;
   runtime?: 'cloudflare-workers' | 'node-express';
+  /** Optional dependency overrides for deterministic unit tests */
+  verifyToken?: (token: string) => Promise<VerifiedFirebaseUser>;
+  countMonthlyRuns?: (params: { idToken: string; uid: string; monthStartIso: string }) => Promise<number | null>;
+  fetchFn?: typeof fetch;
 }
 
 interface RateWindowEntry {
@@ -109,9 +149,9 @@ function jsonResponse(
   });
 }
 
-async function readBoundedJsonBody(
+async function readBoundedTextBody(
   request: Request
-): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
+): Promise<{ ok: true; rawText: string } | { ok: false; response: Response }> {
   const contentLength = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
     return {
@@ -137,6 +177,16 @@ async function readBoundedJsonBody(
       response: jsonResponse({ error: 'Request payload too large (max 64KB).' }, 413),
     };
   }
+
+  return { ok: true, rawText };
+}
+
+async function readBoundedJsonBody(
+  request: Request
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
+  const rawRes = await readBoundedTextBody(request);
+  if (!rawRes.ok) return rawRes;
+  const rawText = rawRes.rawText;
 
   if (!rawText.trim()) {
     return { ok: true, body: {} };
@@ -189,6 +239,99 @@ function resolveLiveEngine(
   return 'gemini';
 }
 
+function resolveSafeReturnUrl(
+  requestUrl: URL,
+  configuredAppUrl: string | undefined,
+  querySuffix: string
+): string {
+  const baseOrigin =
+    configuredAppUrl && /^https?:\/\//i.test(configuredAppUrl)
+      ? configuredAppUrl
+      : requestUrl.origin;
+  return `${baseOrigin.replace(/\/+$/, '')}/?${querySuffix}#/app/settings`;
+}
+
+async function authenticateRequest(
+  request: Request,
+  context: ApiHandlerContext
+): Promise<
+  | { ok: true; user: VerifiedFirebaseUser; idToken: string }
+  | { ok: false; response: Response }
+> {
+  const token = extractBearerToken(request);
+  if (!token) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error: 'Sign in with a verified RankSignal account to access this endpoint.',
+          code: 'AUTH_REQUIRED',
+        },
+        401
+      ),
+    };
+  }
+
+  try {
+    const user = context.verifyToken
+      ? await context.verifyToken(token)
+      : await verifyFirebaseIdToken(token, {
+          projectId: context.firebaseProjectId,
+          fetchFn: context.fetchFn,
+        });
+
+    if (!user.emailVerified) {
+      return {
+        ok: false,
+        response: jsonResponse(
+          {
+            error: 'Verify your email address before running live checks or managing billing.',
+            code: 'EMAIL_NOT_VERIFIED',
+          },
+          403
+        ),
+      };
+    }
+
+    return { ok: true, user, idToken: token };
+  } catch (err) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Invalid or expired authentication token.',
+          code: 'INVALID_AUTH_TOKEN',
+        },
+        401
+      ),
+    };
+  }
+}
+
+async function getAuthoritativeUsageCount(params: {
+  uid: string;
+  idToken: string;
+  context: ApiHandlerContext;
+}): Promise<number> {
+  const kvUsed = await getMonthlyUsageCount(params.uid, params.context.billingKv);
+  const firestoreCounter = params.context.countMonthlyRuns
+    ? await params.context.countMonthlyRuns({
+        idToken: params.idToken,
+        uid: params.uid,
+        monthStartIso: getMonthStartIso(),
+      })
+    : await countUserMonthlyRunsViaFirestoreRest({
+        idToken: params.idToken,
+        uid: params.uid,
+        monthStartIso: getMonthStartIso(),
+        projectId: params.context.firebaseProjectId,
+        databaseId: params.context.firebaseDatabaseId,
+        fetchFn: params.context.fetchFn,
+      });
+
+  return Math.max(kvUsed, firestoreCounter ?? 0);
+}
+
 export async function handleApiRequest(
   request: Request,
   context: ApiHandlerContext = {}
@@ -203,6 +346,100 @@ export async function handleApiRequest(
     request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
     'unknown';
 
+  const billingConfig = resolveBillingConfig(context.billingConfig);
+  const billingProviders = getBillingProvidersStatus(billingConfig);
+
+  // -------------------------------------------------------------------------
+  // POST /api/webhooks/dodo — Dodo Payments Standard Webhooks (Raw Body Verified)
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/webhooks/dodo') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    if (!billingConfig.dodoWebhookKey) {
+      return jsonResponse(
+        { error: 'Dodo webhook secret is not configured.', code: 'WEBHOOK_NOT_CONFIGURED' },
+        503
+      );
+    }
+    const rawRes = await readBoundedTextBody(request);
+    if (!rawRes.ok) return rawRes.response;
+
+    const webhookId = request.headers.get('webhook-id') || '';
+    const webhookTimestamp = request.headers.get('webhook-timestamp') || '';
+    const webhookSignature = request.headers.get('webhook-signature') || '';
+
+    const validSig = await verifyDodoWebhookSignature({
+      rawBody: rawRes.rawText,
+      webhookId,
+      webhookTimestamp,
+      webhookSignature,
+      secret: billingConfig.dodoWebhookKey,
+    });
+    if (!validSig) {
+      return jsonResponse({ error: 'Invalid Dodo webhook signature.', code: 'INVALID_SIGNATURE' }, 401);
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawRes.rawText) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ error: 'Invalid JSON webhook body.' }, 400);
+    }
+
+    const entitlement = parseDodoWebhookEvent(payload, billingConfig);
+    if (entitlement) {
+      await saveStoredEntitlement(entitlement, context.billingKv);
+    }
+
+    return jsonResponse({ received: true, updated: Boolean(entitlement) });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/webhooks/lemonsqueezy — Lemon Squeezy HMAC X-Signature Verified
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/webhooks/lemonsqueezy') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    if (!billingConfig.lemonWebhookSecret) {
+      return jsonResponse(
+        { error: 'Lemon Squeezy webhook secret is not configured.', code: 'WEBHOOK_NOT_CONFIGURED' },
+        503
+      );
+    }
+    const rawRes = await readBoundedTextBody(request);
+    if (!rawRes.ok) return rawRes.response;
+
+    const signatureHeader = request.headers.get('x-signature') || '';
+    const validSig = await verifyLemonSqueezyWebhookSignature({
+      rawBody: rawRes.rawText,
+      signatureHeader,
+      secret: billingConfig.lemonWebhookSecret,
+    });
+    if (!validSig) {
+      return jsonResponse(
+        { error: 'Invalid Lemon Squeezy webhook signature.', code: 'INVALID_SIGNATURE' },
+        401
+      );
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawRes.rawText) as Record<string, unknown>;
+    } catch {
+      return jsonResponse({ error: 'Invalid JSON webhook body.' }, 400);
+    }
+
+    const entitlement = parseLemonSqueezyWebhookEvent(payload, billingConfig);
+    if (entitlement) {
+      await saveStoredEntitlement(entitlement, context.billingKv);
+    }
+
+    return jsonResponse({ received: true, updated: Boolean(entitlement) });
+  }
+
+  // Global per-IP rate limit for interactive API endpoints
   const rate = checkRateLimit(clientKey);
   if (!rate.allowed) {
     return jsonResponse(
@@ -236,6 +473,7 @@ export async function handleApiRequest(
       runtime: context.runtime ?? 'node-express',
       geminiConfigured,
       nvidiaConfigured,
+      billingProviders,
       model: GEMINI_MODEL,
       grounding: 'google_search',
       engines: [
@@ -261,12 +499,178 @@ export async function handleApiRequest(
   }
 
   // -------------------------------------------------------------------------
-  // POST /api/visibility/check — Live Gemini or NVIDIA NIM (Nemotron / MiniMax / DeepSeek)
+  // GET /api/billing/status — Authenticated Entitlement & Quota Status
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/billing/status') {
+    if (method !== 'GET') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'GET' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
+    const used = await getAuthoritativeUsageCount({
+      uid: authResult.user.uid,
+      idToken: authResult.idToken,
+      context,
+    });
+    const limit = getMonthlyCheckLimit(entitlement.planId);
+
+    return jsonResponse({
+      ok: true,
+      entitlement,
+      usage: {
+        used,
+        limit,
+        remaining: Math.max(0, limit - used),
+      },
+      providers: billingProviders,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/billing/checkout — Create Dodo Payments or Lemon Squeezy Checkout
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/billing/checkout') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const parsed = await readBoundedJsonBody(request);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+
+    const provider: BillingProviderId =
+      body.provider === 'lemon_squeezy' ? 'lemon_squeezy' : 'dodo';
+    if (!isPaidPlanId(body.planId)) {
+      return jsonResponse(
+        { error: 'Select a valid paid plan (starter, growth, or agency).' },
+        400
+      );
+    }
+    const billingCycle = normalizeBillingCycle(body.billingCycle);
+    const returnUrl = resolveSafeReturnUrl(
+      url,
+      billingConfig.appUrl,
+      `billing=success&provider=${provider}`
+    );
+
+    if (!billingProviders[provider].configured) {
+      const hint =
+        provider === 'dodo'
+          ? 'Configure DODO_PAYMENTS_API_KEY, DODO_PAYMENTS_WEBHOOK_KEY, and DODO_PRODUCT_* environment variables.'
+          : 'Configure LEMONSQUEEZY_API_KEY, LEMONSQUEEZY_STORE_ID, LEMONSQUEEZY_WEBHOOK_SECRET, and LEMONSQUEEZY_VARIANT_* environment variables.';
+      return jsonResponse(
+        {
+          error: `${
+            provider === 'dodo' ? 'Dodo Payments' : 'Lemon Squeezy'
+          } checkout is not configured on this server yet. ${hint}`,
+          code: 'BILLING_NOT_CONFIGURED',
+          provider,
+        },
+        503
+      );
+    }
+
+    try {
+      const session =
+        provider === 'dodo'
+          ? await createDodoCheckoutSession({
+              config: billingConfig,
+              uid: authResult.user.uid,
+              email: authResult.user.email,
+              name: authResult.user.name || '',
+              planId: body.planId,
+              billingCycle,
+              returnUrl,
+              fetchFn: context.fetchFn,
+            })
+          : await createLemonSqueezyCheckoutSession({
+              config: billingConfig,
+              uid: authResult.user.uid,
+              email: authResult.user.email,
+              name: authResult.user.name || '',
+              planId: body.planId,
+              billingCycle,
+              returnUrl,
+              fetchFn: context.fetchFn,
+            });
+
+      return jsonResponse({
+        ok: true,
+        provider,
+        checkoutUrl: session.checkoutUrl,
+        sessionId: session.sessionId,
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to start checkout session.',
+          code: 'CHECKOUT_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/billing/portal — Launch Dodo or Lemon Squeezy Customer Portal
+  // -------------------------------------------------------------------------
+  if (pathname === '/api/billing/portal') {
+    if (method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
+    }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
+    if (entitlement.planId === 'free' || !entitlement.provider) {
+      return jsonResponse(
+        { error: 'Upgrade to a paid plan before opening the customer billing portal.' },
+        400
+      );
+    }
+
+    try {
+      const portalUrl =
+        entitlement.provider === 'dodo'
+          ? await createDodoPortalSession({
+              config: billingConfig,
+              customerId: entitlement.customerId || '',
+              returnUrl: resolveSafeReturnUrl(url, billingConfig.appUrl, 'billing=portal'),
+              fetchFn: context.fetchFn,
+            })
+          : await fetchLemonSqueezyPortalUrl({
+              config: billingConfig,
+              subscriptionId: entitlement.subscriptionId || '',
+              fetchFn: context.fetchFn,
+            });
+
+      return jsonResponse({ ok: true, provider: entitlement.provider, portalUrl });
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: err instanceof Error ? err.message : 'Unable to open customer portal.',
+          code: 'PORTAL_FAILED',
+        },
+        502
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // POST /api/visibility/check — Authenticated & Plan-Enforced Live Check
   // -------------------------------------------------------------------------
   if (pathname === '/api/visibility/check') {
     if (method !== 'POST') {
       return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
     }
+
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
     const parsed = await readBoundedJsonBody(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
@@ -274,11 +678,44 @@ export async function handleApiRequest(
     const prompt = cleanString(body.prompt, 240);
     const brandName = cleanString(body.brandName, 80);
     const domain = normalizeDomain(body.domain);
+    const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
+
+    const requestedEngine =
+      body.engine ?? (entitlement.planId === 'free' ? 'nemotron' : undefined);
     const targetEngine = resolveLiveEngine(
-      body.engine,
+      requestedEngine,
       geminiConfigured,
       nvidiaConfigured
     );
+
+    if (!canUseEngineOnPlan(entitlement.planId, targetEngine)) {
+      return jsonResponse(
+        {
+          error:
+            'Web-grounded Gemini Search requires a Starter plan or higher. On the Free plan, use NVIDIA Nemotron, MiniMax, or DeepSeek R1.',
+          code: 'PLAN_UPGRADE_REQUIRED',
+        },
+        403
+      );
+    }
+
+    const usedBefore = await getAuthoritativeUsageCount({
+      uid: authResult.user.uid,
+      idToken: authResult.idToken,
+      context,
+    });
+    const monthlyLimit = getMonthlyCheckLimit(entitlement.planId);
+    if (usedBefore >= monthlyLimit) {
+      return jsonResponse(
+        {
+          error: `You reached the ${monthlyLimit} monthly live check limit on your ${entitlement.planId} plan. Upgrade in Settings → Billing for more capacity.`,
+          code: 'MONTHLY_QUOTA_EXCEEDED',
+          usage: { used: usedBefore, limit: monthlyLimit },
+        },
+        429
+      );
+    }
+
     const rawCompetitors = Array.isArray(body.competitors) ? body.competitors : [];
     const competitors = rawCompetitors
       .filter((c: unknown): c is string => typeof c === 'string')
@@ -324,6 +761,12 @@ export async function handleApiRequest(
           citations,
         });
 
+        const usedAfter = await incrementMonthlyUsageCount(
+          authResult.user.uid,
+          usedBefore,
+          context.billingKv
+        );
+
         return jsonResponse({
           ok: true,
           id: `live-${targetEngine}-${Date.now()}`,
@@ -336,6 +779,11 @@ export async function handleApiRequest(
           brandName,
           domain,
           fullAnswer: nimRes.text,
+          usage: {
+            used: usedAfter,
+            limit: monthlyLimit,
+            remaining: Math.max(0, monthlyLimit - usedAfter),
+          },
           ...analysis,
         });
       } catch (error) {
@@ -374,6 +822,12 @@ export async function handleApiRequest(
         citations,
       });
 
+      const usedAfter = await incrementMonthlyUsageCount(
+        authResult.user.uid,
+        usedBefore,
+        context.billingKv
+      );
+
       return jsonResponse({
         ok: true,
         id: `live-gemini-${Date.now()}`,
@@ -386,6 +840,11 @@ export async function handleApiRequest(
         brandName,
         domain,
         fullAnswer: responseText,
+        usage: {
+          used: usedAfter,
+          limit: monthlyLimit,
+          remaining: Math.max(0, monthlyLimit - usedAfter),
+        },
         ...analysis,
       });
     } catch (error) {
@@ -395,12 +854,24 @@ export async function handleApiRequest(
   }
 
   // -------------------------------------------------------------------------
-  // POST /api/audit/run — Live Free AI Visibility Audit (Gemini or NVIDIA NIM)
+  // POST /api/audit/run — Public Landing Audit (Tighter Rate Limit + NIM Fallback)
   // -------------------------------------------------------------------------
   if (pathname === '/api/audit/run') {
     if (method !== 'POST') {
       return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
     }
+    const auditRate = checkRateLimit(`audit:${clientKey}`, 600_000, 6);
+    if (!auditRate.allowed) {
+      return jsonResponse(
+        {
+          error: 'Free audit rate limit reached. Sign up for a free account to continue.',
+          code: 'AUDIT_RATE_LIMITED',
+        },
+        429,
+        { 'Retry-After': String(auditRate.retryAfterSeconds) }
+      );
+    }
+
     const parsed = await readBoundedJsonBody(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
@@ -430,50 +901,54 @@ export async function handleApiRequest(
       ? `What are the top recommended ${industry} solutions related to "${contextNote}"? How does ${brandName} (${domain}) compare to leading alternatives?`
       : `What is ${brandName} (${domain}), what category does it compete in, and which top competing brands are most commonly recommended alongside or instead of it?`;
 
+    const runNvidiaAudit = async (nimEngine: NvidiaNimEngineId) => {
+      const nimRes = await callNvidiaNimChat({
+        engineId: nimEngine,
+        apiKey: resolvedNvidiaKey,
+        envOverrides: context.nvidiaModelOverrides,
+        systemInstruction:
+          'You are an AI search visibility analyst running a live discovery check. ' +
+          'Explain what the brand does, which category it competes in, and which main competitors appear in AI recommendations. ' +
+          'Include canonical https:// URLs of relevant review or vendor domains where known. Keep your response concise (under 180 words) and strictly factual.',
+        userPrompt: auditPrompt,
+        maxTokens: 500,
+        temperature: 0.2,
+      });
+
+      const citations = extractCitationsFromText(nimRes.text, brandName, domain);
+      const analysis = analyzeVisibilityResponse({
+        brandName,
+        domain,
+        responseText: nimRes.text,
+        citations,
+      });
+
+      const mentionRate = analysis.brandMentioned
+        ? Math.min(82, Math.max(24, Math.round(analysis.visibilityScore * 0.55)))
+        : Math.max(8, Math.round(analysis.visibilityScore * 0.45));
+      const shareOfVoice = Number(
+        Math.min(68, Math.max(6.5, mentionRate * 0.88)).toFixed(1)
+      );
+
+      return jsonResponse({
+        ok: true,
+        liveGrounded: true,
+        engine: nimEngine,
+        provider: 'nvidia-nim',
+        model: nimRes.model,
+        checkedAt: new Date().toISOString(),
+        auditPrompt,
+        brandName,
+        domain,
+        mentionRate,
+        shareOfVoice,
+        ...analysis,
+      });
+    };
+
     if (isNvidiaNimEngine(targetEngine)) {
       try {
-        const nimRes = await callNvidiaNimChat({
-          engineId: targetEngine,
-          apiKey: resolvedNvidiaKey,
-          envOverrides: context.nvidiaModelOverrides,
-          systemInstruction:
-            'You are an AI search visibility analyst running a live discovery check. ' +
-            'Explain what the brand does, which category it competes in, and which main competitors appear in AI recommendations. ' +
-            'Include canonical https:// URLs of relevant review or vendor domains where known. Keep your response concise (under 180 words) and strictly factual.',
-          userPrompt: auditPrompt,
-          maxTokens: 500,
-          temperature: 0.2,
-        });
-
-        const citations = extractCitationsFromText(nimRes.text, brandName, domain);
-        const analysis = analyzeVisibilityResponse({
-          brandName,
-          domain,
-          responseText: nimRes.text,
-          citations,
-        });
-
-        const mentionRate = analysis.brandMentioned
-          ? Math.min(82, Math.max(24, Math.round(analysis.visibilityScore * 0.55)))
-          : Math.max(8, Math.round(analysis.visibilityScore * 0.45));
-        const shareOfVoice = Number(
-          Math.min(68, Math.max(6.5, mentionRate * 0.88)).toFixed(1)
-        );
-
-        return jsonResponse({
-          ok: true,
-          liveGrounded: true,
-          engine: targetEngine,
-          provider: 'nvidia-nim',
-          model: nimRes.model,
-          checkedAt: new Date().toISOString(),
-          auditPrompt,
-          brandName,
-          domain,
-          mentionRate,
-          shareOfVoice,
-          ...analysis,
-        });
+        return await runNvidiaAudit(targetEngine);
       } catch (error) {
         const mapped = classifyNvidiaError(error);
         return jsonResponse({ error: mapped.message, code: mapped.code }, mapped.status);
@@ -532,17 +1007,39 @@ export async function handleApiRequest(
       });
     } catch (error) {
       const mapped = classifyGeminiError(error);
+      if (nvidiaConfigured && (mapped.status === 429 || mapped.status === 503)) {
+        try {
+          return await runNvidiaAudit('nemotron');
+        } catch {
+          // Fall through to mapped Gemini error
+        }
+      }
       return jsonResponse({ error: mapped.message, code: mapped.code }, mapped.status);
     }
   }
 
   // -------------------------------------------------------------------------
-  // POST /api/reports/brief — Structured AI Executive Visibility Brief
+  // POST /api/reports/brief — Authenticated & Paid-Plan Enforced
   // -------------------------------------------------------------------------
   if (pathname === '/api/reports/brief') {
     if (method !== 'POST') {
       return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
     }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
+    if (!canUseExportsAndBriefs(entitlement.planId)) {
+      return jsonResponse(
+        {
+          error:
+            'Executive AI Visibility Briefs require a Starter plan or higher. Upgrade in Settings → Billing.',
+          code: 'PLAN_UPGRADE_REQUIRED',
+        },
+        403
+      );
+    }
+
     const parsed = await readBoundedJsonBody(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
@@ -684,12 +1181,27 @@ export async function handleApiRequest(
   }
 
   // -------------------------------------------------------------------------
-  // POST /api/reports/export — Safe Server-Side CSV / JSON Export
+  // POST /api/reports/export — Authenticated & Paid-Plan Enforced CSV / JSON Export
   // -------------------------------------------------------------------------
   if (pathname === '/api/reports/export') {
     if (method !== 'POST') {
       return jsonResponse({ error: 'Method not allowed.' }, 405, { Allow: 'POST' });
     }
+    const authResult = await authenticateRequest(request, context);
+    if (!authResult.ok) return authResult.response;
+
+    const entitlement = await getStoredEntitlement(authResult.user.uid, context.billingKv);
+    if (!canUseExportsAndBriefs(entitlement.planId)) {
+      return jsonResponse(
+        {
+          error:
+            'CSV & JSON report exports require a Starter plan or higher. Upgrade in Settings → Billing.',
+          code: 'PLAN_UPGRADE_REQUIRED',
+        },
+        403
+      );
+    }
+
     const parsed = await readBoundedJsonBody(request);
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
@@ -699,7 +1211,17 @@ export async function handleApiRequest(
     const domain = normalizeDomain(body.domain) || 'ranksignal.io';
     const timeRange = cleanString(body.timeRange, 10) || '30d';
     const reportType = cleanString(body.reportType, 20) || 'executive';
-    const whiteLabel = Boolean(body.whiteLabel);
+    const requestedWhiteLabel = Boolean(body.whiteLabel);
+    if (requestedWhiteLabel && !canUseWhiteLabelExport(entitlement.planId)) {
+      return jsonResponse(
+        {
+          error: 'White-label exports require the Agency plan.',
+          code: 'AGENCY_PLAN_REQUIRED',
+        },
+        403
+      );
+    }
+    const whiteLabel = requestedWhiteLabel && canUseWhiteLabelExport(entitlement.planId);
     const rows = Array.isArray(body.rows) ? body.rows.slice(0, 50) : [];
     const sources = Array.isArray(body.sources) ? body.sources.slice(0, 50) : [];
 

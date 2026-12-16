@@ -17,7 +17,6 @@ import {
   DEFAULT_USER,
   EngineFilter,
   INITIAL_PROMPTS,
-  INITIAL_TEAM_MEMBERS,
   INITIAL_WEBSITES,
   PromptCategory,
   SimulatedAiAnswer,
@@ -74,6 +73,12 @@ export interface CloudWorkspaceSnapshot {
 
 const MAX_LIST_LIMIT = 50;
 
+function resolveAuthProvider(fbUser: User): 'google' | 'email' {
+  return fbUser.providerData.some((p) => p.providerId === 'google.com')
+    ? 'google'
+    : 'email';
+}
+
 function buildDemoAnswersForPrompt(
   promptId: string,
   promptText: string,
@@ -85,7 +90,7 @@ function buildDemoAnswersForPrompt(
   return [
     {
       id: `ans-${promptId}`,
-      engine: engines[0] ?? 'chatgpt',
+      engine: engines[0] ?? 'nemotron',
       checkedAt: 'Synced (Demo dataset)',
       brandMentioned: true,
       rankPosition: 2,
@@ -143,6 +148,7 @@ export async function loadOrBootstrapUserWorkspace(
   const uid = fbUser.uid;
   const userPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
+  const authProvider = resolveAuthProvider(fbUser);
 
   let userSnap;
   try {
@@ -166,14 +172,18 @@ export async function loadOrBootstrapUserWorkspace(
     const firstName = displayName.split(' ')[0] || 'My';
     const workspaceName = sanitizeString(`${firstName}'s Workspace`, 100, 'RankSignal Workspace');
 
+    // New cloud accounts always bootstrap onto the $0 Free tier within Free limits (1 site, <= 5 prompts).
+    const initialPlanId = 'free' as const;
+    const initialBillingCycle = 'monthly' as const;
+
     const initialUserPayload = {
       uid,
       name: displayName,
       email: verifiedEmail,
       role: DEFAULT_USER.role,
       workspaceName,
-      planId: DEFAULT_USER.planId,
-      billingCycle: DEFAULT_USER.billingCycle,
+      planId: initialPlanId,
+      billingCycle: initialBillingCycle,
       activeWebsiteId,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -186,13 +196,10 @@ export async function loadOrBootstrapUserWorkspace(
       handleFirestoreError(error, OperationType.CREATE, userPath);
     }
 
-    // One-time minimal initial seed (2 websites, 4 prompts, 2 team members = 8 docs total <= 10 limit)
-    const starterSites = INITIAL_WEBSITES.slice(0, 2);
-    for (const site of starterSites) {
-      await createWebsiteInCloud(uid, site);
-    }
+    // Minimal Free-tier starter seed (1 website + 3 prompts + 1 owner = 5 docs total)
+    await createWebsiteInCloud(uid, INITIAL_WEBSITES[0]);
 
-    const starterPrompts = INITIAL_PROMPTS.slice(0, 4);
+    const starterPrompts = INITIAL_PROMPTS.slice(0, 3);
     for (const item of starterPrompts) {
       await createPromptInCloud(uid, item);
     }
@@ -205,29 +212,32 @@ export async function loadOrBootstrapUserWorkspace(
       status: 'Active',
     };
     await createTeamMemberInCloud(uid, ownerMember);
-    await createTeamMemberInCloud(uid, INITIAL_TEAM_MEMBERS[1]);
 
     workspaceUser = {
       name: displayName,
       email: verifiedEmail,
       role: DEFAULT_USER.role,
       workspaceName,
-      planId: DEFAULT_USER.planId,
-      billingCycle: DEFAULT_USER.billingCycle,
-      authProvider: 'google',
+      planId: initialPlanId,
+      billingCycle: initialBillingCycle,
+      authProvider,
     };
   } else {
     const data = userSnap.data();
-    const planId = ALLOWED_PLANS.includes(data.planId) ? data.planId : DEFAULT_USER.planId;
+    const planId = ALLOWED_PLANS.includes(data.planId) ? data.planId : 'free';
     const billingCycle = ALLOWED_BILLING.includes(data.billingCycle)
       ? data.billingCycle
-      : DEFAULT_USER.billingCycle;
+      : 'monthly';
     activeWebsiteId = isValidFirestoreId(data.activeWebsiteId)
       ? data.activeWebsiteId
       : INITIAL_WEBSITES[0].id;
 
     workspaceUser = {
-      name: sanitizeString(String(data.name ?? fbUser.displayName ?? DEFAULT_USER.name), 100, DEFAULT_USER.name),
+      name: sanitizeString(
+        String(data.name ?? fbUser.displayName ?? DEFAULT_USER.name),
+        100,
+        DEFAULT_USER.name
+      ),
       email: String(data.email ?? fbUser.email ?? DEFAULT_USER.email),
       role: sanitizeString(String(data.role ?? DEFAULT_USER.role), 80, DEFAULT_USER.role),
       workspaceName: sanitizeString(
@@ -237,7 +247,7 @@ export async function loadOrBootstrapUserWorkspace(
       ),
       planId,
       billingCycle,
-      authProvider: 'google',
+      authProvider,
     };
   }
 
@@ -302,12 +312,12 @@ export async function loadOrBootstrapUserWorkspace(
 
   const prompts: TrackedPromptItem[] = promptsSnap.docs.map((snap) => {
     const d = snap.data();
-    const rawEngines = Array.isArray(d.engines) ? d.engines : ['chatgpt'];
+    const rawEngines = Array.isArray(d.engines) ? d.engines : ['nemotron'];
     const engines = rawEngines.filter((e): e is Exclude<EngineFilter, 'all'> =>
       ALLOWED_ENGINES.includes(e as Exclude<EngineFilter, 'all'>)
     );
     const safeEngines: Exclude<EngineFilter, 'all'>[] =
-      engines.length > 0 ? engines.slice(0, 4) : ['chatgpt'];
+      engines.length > 0 ? engines.slice(0, 4) : ['nemotron'];
     const category: PromptCategory = ALLOWED_CATEGORIES.includes(d.category)
       ? d.category
       : 'Buyer Recommendations';
@@ -370,7 +380,7 @@ export async function loadOrBootstrapUserWorkspace(
 
     const engine: Exclude<EngineFilter, 'all'> = ALLOWED_ENGINES.includes(d.engine)
       ? d.engine
-      : 'gemini';
+      : 'nemotron';
     const sentiment: 'Positive' | 'Neutral' | 'Missed' =
       d.sentiment === 'Positive' || d.sentiment === 'Neutral' ? d.sentiment : 'Missed';
 
@@ -389,7 +399,7 @@ export async function loadOrBootstrapUserWorkspace(
       topCompetitor: sanitizeString(String(d.topCompetitor ?? 'Google'), 80, 'Google'),
       excerpt: sanitizeString(String(d.excerpt ?? ''), 2000, 'Live grounded answer'),
       citedUrls,
-      checkedAt: 'Live Gemini · Saved',
+      checkedAt: `Live ${engine} · Saved`,
       liveGrounded: Boolean(d.liveGrounded),
     };
   });
@@ -413,7 +423,7 @@ export async function loadOrBootstrapUserWorkspace(
     }));
     return {
       ...p,
-      lastChecked: 'Live Gemini · Saved',
+      lastChecked: liveRuns[0]?.checkedAt ?? 'Live · Saved',
       answers: [...liveAnswers, ...p.answers],
     };
   });
@@ -437,7 +447,7 @@ export async function updateUserWorkspaceInCloud(
   patch: Partial<
     Pick<
       WorkspaceUser,
-      'name' | 'role' | 'workspaceName' | 'planId' | 'billingCycle'
+      'name' | 'role' | 'workspaceName' | 'billingCycle'
     > & { activeWebsiteId?: string }
   >
 ): Promise<void> {
@@ -454,9 +464,6 @@ export async function updateUserWorkspaceInCloud(
   }
   if (patch.workspaceName !== undefined) {
     updateData.workspaceName = sanitizeString(patch.workspaceName, 100, 'RankSignal Workspace');
-  }
-  if (patch.planId !== undefined && ALLOWED_PLANS.includes(patch.planId)) {
-    updateData.planId = patch.planId;
   }
   if (patch.billingCycle !== undefined && ALLOWED_BILLING.includes(patch.billingCycle)) {
     updateData.billingCycle = patch.billingCycle;
@@ -530,7 +537,7 @@ export async function createPromptInCloud(
       ? item.category
       : 'Buyer Recommendations',
     status: item.status === 'Paused' ? 'Paused' : 'Active',
-    engines: safeEngines.length > 0 ? safeEngines : ['chatgpt'],
+    engines: safeEngines.length > 0 ? safeEngines : ['nemotron'],
     mentionRate: clampNumber(item.mentionRate, 0, 100),
     avgPosition:
       item.avgPosition === null ? null : clampNumber(item.avgPosition, 1, 20),
@@ -631,7 +638,7 @@ export async function deleteTeamMemberInCloud(
   if (!isValidFirestoreId(memberId)) return;
   const path = `users/${uid}/teamMembers/${memberId}`;
   try {
-    await deleteDoc(doc(db, 'users', uid, 'teamMembers', memberId));
+    await deleteDoc(db, 'users', uid, 'teamMembers', memberId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -662,7 +669,7 @@ export async function createMonitoringRunInCloud(
     prompt: safePrompt,
     brandName: cleanBrand.length >= 2 ? cleanBrand : `${cleanBrand}x`,
     domain: safeDomain,
-    engine: ALLOWED_ENGINES.includes(run.engine) ? run.engine : 'gemini',
+    engine: ALLOWED_ENGINES.includes(run.engine) ? run.engine : 'nemotron',
     brandMentioned: Boolean(run.brandMentioned),
     rankPosition:
       run.rankPosition === null ? null : clampNumber(run.rankPosition, 1, 20),
